@@ -1,5 +1,7 @@
 # Simulations, downstream generation and implementation handoff
 
+The [connected workflow follow-up](06-connected-workflows-follow-up.md) adds the saved Dream, Profile activation control and Library candidate producer findings.
+
 The simulation and artifact generation probes used the same application checkout and database through a loopback diagnostic runtime that set Ollama's thinking flag to false. State before these runs came from the audited stock chat cohort. Some run inputs therefore already contained stock-chat draft text and inaccurate recalled state. The diagnostic results test the products' ability to use and protect that state after valid final-answer generation becomes possible.
 
 ## P1 · Arena rewards degraded turns and misstates why the winner won

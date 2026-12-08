@@ -16,6 +16,7 @@ The Library demonstrated real reuse with a unique source marker. Several consume
 | [Library and Collective](03-library-and-collective.md) | Private-item review and retirement, exact-marker reuse, unsupported recovery, broadcast and timeline |
 | [Browser readability](04-ui-and-readable-output.md) | 36 Chromium visits, keyboard probes, model selector, contrast and mobile navigation |
 | [Simulations and handoff](05-downstream-and-handoff.md) | Arena, Challenge, relationships, Creative, Journal, Dream, Profile, Scenarios and implementation acceptance checks |
+| [Connected workflow follow-up](06-connected-workflows-follow-up.md) | Saved Dream influence, Profile activation replay, Creative publication, Journal save and Library candidate promotion |
 
 ## What counts as success
 
