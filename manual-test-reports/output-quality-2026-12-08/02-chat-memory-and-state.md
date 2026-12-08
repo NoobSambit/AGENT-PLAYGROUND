@@ -39,3 +39,7 @@ See [emotion and message write](../../src/lib/services/chatTurnService.ts#L179),
 | Mara 3 | 200 | `message_7067818b4a444a429802bb90fe3a0e43` | 6 | Passed |
 
 Local captures are in `tmp/output-audit-2026-12-08/raw/03-mara-chat-*.json` and `03-mara-memory-after-*.json`. The raw output includes generated scratch text and stays local.
+
+## Fourth-turn follow-up and derived quality
+
+The direct recall endpoint ranked the inventory correction first among nine results. It also returned the hypothetical and duplicated preference records. In stock chat, Mara's exact three-bullet request received a 4,522-character draft about the agent's persona, clipped before a final answer. The reply passed validation, reported seven memory references, and generated an `artifact_summary` memory beginning with “Thinking Process.” The graph returned five potential contradictions, two of which compared records with the identical “Preference: blunt feedback without generic encouragement” summary. The learning snapshot reported a positive “Structured responses work well for general chat requests” pattern and zero blocked output-quality observations. These are concrete examples of a correct retrieval hit coexisting with a failed final answer and misleading derived signals.
