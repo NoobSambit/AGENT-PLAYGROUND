@@ -13,6 +13,12 @@ This docs set is organized around the product, the runtime architecture, the per
 - [`workspace-sections/README.md`](./workspace-sections/README.md): section-by-section manuals for every `/agents/[id]` tab plus the `/simulation` arena, with real route, service, repository, and schema mapping.
 - [`development.md`](./development.md): repo conventions and migration-era development rules.
 
+## Output quality audits
+
+- [December Qwen 3.5 audit](../manual-test-reports/output-quality-2026-12-08/README.md) covers fresh-agent behavior, feature propagation, generation quality, and desktop and mobile readability.
+- [April Qwen 2.5 audit](./agent-output-quality-audit-2026-04-14.md) records the earlier single-agent output checks.
+- [July political cohort exercise](../manual-test-reports/political-agents-2026-07-07/README.md) contains the previous multi-agent endpoint and transcript evidence.
+
 ## Feature Docs
 
 Use [`features/README.md`](./features/README.md) as the main index for per-feature files under [`docs/features/`](./features/).

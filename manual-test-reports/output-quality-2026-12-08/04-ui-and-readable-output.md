@@ -25,6 +25,12 @@ The Chat inspector uses “Turn provenance,” “Context packet,” “Domain u
 
 Acceptance check. A reader should be able to identify the latest local change, the reason, and its source without opening a raw trace. Lead with the actual response, decision or outcome and reveal diagnostic scores and IDs on demand. Show selected provider, model used, and fallback status where readers need them.
 
+## P0 · The visible provider selection can send chat to an uninstalled model
+
+After Ollama was reinstalled with only the Qwen 3.5 tag, Chromium selected Ollama through the Arena provider control and returned to an agent's Chat tab. The workspace displayed the Qwen 3.5 tag from that agent's prior activity. The browser had a provider cookie with no model cookie. Clicking Send on a short message returned HTTP 200 for `ollama / llama3.2`, with a persisted fallback reply and passing response validation. The selected provider control writes the provider only. Chat sends no model header and the runtime falls back to its configured model name. The home workspace's historical provider label can make this failure look like a Qwen response.
+
+Acceptance check. Give the user a view of installed, selected and executed model names. Resolve the same selected model for chat and structured generation. A missing model should be exposed before agent state is advanced. See [preference store](../../src/stores/llmPreferenceStore.ts#L19), [chat request](../../src/app/agents/%5Bid%5D/page.tsx#L401) and [server model selection](../../src/lib/llm/requestPreference.ts#L14).
+
 ## Checks that worked and limitations
 
 The Library Add Item dialog opened with the keyboard, closed with Escape and returned focus to the trigger in the targeted mobile check. Tab reached the mobile chat submission control. All surveyed views loaded at their tested widths. One initial 390px Arena pass returned a 392px document, while a later stabilized setup measured 390px, so persistent overflow is unconfirmed.
