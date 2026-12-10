@@ -28,11 +28,10 @@ Migration-only variables:
 
 ```bash
 npm install
-npm run db:migrate
 npm run dev
 ```
 
-`npm run dev` checks whether the local PostgreSQL instance in `DATABASE_URL` is reachable before starting Next.js. If it is down and the host is local, the script can initialize a repo-local PostgreSQL data directory, start PostgreSQL, run migrations, and later stop PostgreSQL for you.
+`npm run dev` checks the database in `DATABASE_URL`, applies migrations, and starts Next.js. For a local address that refuses the connection, the launcher can initialize a PostgreSQL data directory and start the server. The managed setup requires `initdb` and `postgres` on your PATH.
 
 Recommended `.env.local` values:
 
@@ -43,7 +42,9 @@ LOCAL_PG_LOG_FILE=~/.agent-playground/postgres/postgres.log
 LOCAL_PG_SOCKET_DIR=~/.agent-playground/postgres/socket
 ```
 
-If you prefer using an existing OS-managed PostgreSQL instance, set `LOCAL_PG_START_CMD` and `LOCAL_PG_STOP_CMD` instead.
+Press Ctrl+C once during startup or while Next.js is serving. The launcher stops its workers and waits for its PostgreSQL server to finish shutting down. Data in `LOCAL_PG_DATA_DIR` persists across restarts. An already-running database or a remote database stays under its existing owner's control.
+
+For a development database managed by an OS service, configure both `LOCAL_PG_START_CMD` and `LOCAL_PG_STOP_CMD`. Use commands that return when the requested service action finishes. The stop command runs only when the launcher attempted the paired start command.
 
 ## Recommended Migration Sequence
 

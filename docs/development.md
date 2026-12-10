@@ -13,6 +13,18 @@ npm run db:backfill -- --input=./tmp/firestore-export.json --dry-run
 npm run db:verify-parity -- --input=./tmp/firestore-export.json
 ```
 
+## Development server shutdown
+
+One Ctrl+C interrupts `npm run dev` during database initialization, migrations, or a running Next.js session. The terminal logs the launcher PID, each job's PID, database ownership, and shutdown results. A managed PostgreSQL server writes its own diagnostics to `LOCAL_PG_LOG_FILE`.
+
+On Linux, the launcher terminates the app or migration process group, gives it five seconds to exit, and force-stops a group that stays alive. It also checks for detached workers in the project directory carrying this run's identifier. Then it requests a fast PostgreSQL shutdown and waits up to 30 seconds for the owned server. For paired OS-service commands, it checks that the configured database endpoint closed. A failed shutdown reports the affected component and returns an error.
+
+The Linux regression suite runs the real npm entry point in a pseudo-terminal, serves a page, and uses a disposable database on a separate port. It requires the project dependencies, PostgreSQL binaries and the util-linux `script` command.
+
+```bash
+node --test scripts/dev-with-db.test.mjs
+```
+
 ## Persistence Rules
 
 - Add new persisted features through repositories and services first.

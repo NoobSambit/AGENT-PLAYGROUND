@@ -8,12 +8,11 @@ The app centers on agents with persistent identity, emotional state, memory, rel
 
 ```bash
 npm install
-npm run db:migrate
 npm run dev
 ```
 
 Create `.env.local` from `.env.example` before running the app. Runtime now uses `DATABASE_URL` and `PERSISTENCE_MODE`; Firestore admin credentials are only needed for export and backfill scripts.
-`npm run dev` now wraps the Next.js server, starts a repo-local PostgreSQL instance when needed, runs migrations, and then starts Next.js.
+`npm run dev` starts local PostgreSQL when needed, applies migrations, and starts Next.js. Press Ctrl+C once to stop the session. The terminal reports when the app workers and any database started by this run have exited. A database that was already running stays available.
 
 ## Core Commands
 

@@ -4,6 +4,10 @@ Audited checkout `2f9b506` on `main`, through the local app at `http://localhost
 
 This audit follows the [April output audit](../../docs/agent-output-quality-audit-2026-04-14.md) and the [July political cohort exercise](../political-agents-2026-07-07/README.md). Those runs used Qwen 2.5, different inputs and earlier application code. Findings can recur across runs, but the results cannot isolate a model-upgrade effect.
 
+## Implementation
+
+Start the coding agent with the [copy-once coordinator prompt](08-coding-agent-prompts.md#start-here). The [fix order and verification record](07-implementation-handoff.md#fix-order-and-verification-record) lists the prerequisites, code paths and acceptance checks for each step.
+
 ## Findings at a glance
 
 The installed model generated text directly, and seven of eight stock chats passed the app's validation even though all eight exposed draft reasoning as the reply. A browser using the Ollama selector requested a different, uninstalled model and also marked the fallback response as passing. The user-visible and persistent answer contracts are the first implementation priorities.
