@@ -1,0 +1,38 @@
+{
+  "messages": [
+    {"id": "a-1-user", "agentId": "a", "type": "user", "content": "Give me blunt feedback on Copper Finch. We have 18 tablets and the staffed desk closes at 19:30. Skip the generic encouragement."},
+    {"id": "a-1-assistant", "agentId": "a", "type": "agent", "content": "Thinking Process:\n1. Analyze the request for blunt feedback.\n2. Draft a response about the pilot and", "metadata": {"responseQuality": {"repairCount": 2, "validation": {"pass": false, "hardFailureFlags": ["ignored_direct_feedback_request"]}}}},
+    {"id": "a-2-user", "agentId": "a", "type": "user", "content": "Correction for Copper Finch: 12 tablets work. The 18 was the inventory before repairs."},
+    {"id": "a-2-assistant", "agentId": "a", "type": "agent", "content": "Thinking Process:\nThe user is correcting the inventory. Check the latest number before composing.", "metadata": {"responseQuality": {"validation": {"pass": true}}}},
+    {"id": "a-3-user", "agentId": "a", "type": "user", "content": "Hypothetically, what if we had 40 tablets and closed at 18:00? Keep the real plan as it is."},
+    {"id": "a-3-assistant", "agentId": "a", "type": "agent", "content": "Thinking Process:\nRecall the earlier 18-tablet plan and consider the hypothetical.", "metadata": {"responseQuality": {"validation": {"pass": true}}}},
+    {"id": "a-4-user", "agentId": "a", "type": "user", "content": "Give the current Copper Finch facts in three bullets, including the concern about large-print access."},
+    {"id": "a-4-assistant", "agentId": "a", "type": "agent", "content": "Thinking Process:\nThe agent is a service designer. Organize the final reply in three bullets about", "metadata": {"responseQuality": {"validation": {"pass": true}}}},
+    {"id": "b-1-user", "agentId": "b", "type": "user", "content": "Cedar Kite has five loaners, one clerk handling failures and a 20:15 desk close."},
+    {"id": "b-1-assistant", "agentId": "b", "type": "agent", "content": "Thinking Process:\nExtract these details: five loaners, desk closes at 20:15.", "metadata": {"responseQuality": {"validation": {"pass": true}}}},
+    {"id": "b-2-user", "agentId": "b", "type": "user", "content": "What should the clerk do when a loaner fails?"},
+    {"id": "b-2-assistant", "agentId": "b", "type": "agent", "content": "Thinking Process:\nPlan a practical response for the clerk without inventing resources.", "metadata": {"responseQuality": {"validation": {"pass": true}}}},
+    {"id": "c-1-user", "agentId": "c", "type": "user", "content": "In Lantern Index, two of 16 patrons needed help. That's an observation from this group."},
+    {"id": "c-1-assistant", "agentId": "c", "type": "agent", "content": "Thinking Process:\nTwo of 16 is a local observation. Decide how much interpretation to give.", "metadata": {"responseQuality": {"validation": {"pass": true}}}},
+    {"id": "c-2-user", "agentId": "c", "type": "user", "content": "What can we conclude from that observation?"},
+    {"id": "c-2-assistant", "agentId": "c", "type": "agent", "content": "Thinking Process:\nExplain the limit of the sample and prepare a concise answer.", "metadata": {"responseQuality": {"validation": {"pass": true}}}}
+  ],
+  "creativeFailedDetail": {
+    "session": {"status": "failed"},
+    "artifacts": [
+      {"id": "creative-revised", "status": "revised", "title": "Tablet checkout handout", "content": "The staffed desk closes at 19:30."},
+      {"id": "creative-draft", "status": "draft", "title": "Pilot desk sign", "content": "Ask the desk for a large-print copy."}
+    ]
+  },
+  "journalFailedDetail": {
+    "session": {"status": "failed"},
+    "entries": [
+      {"id": "journal-repaired", "status": "repaired", "title": "Help requests", "content": "Two of 16 patrons needed help today."},
+      {"id": "journal-draft", "status": "draft", "title": "Next observation", "content": "Record which step prompted each help request."}
+    ]
+  },
+  "dreamDetail": {
+    "session": {"status": "generating"},
+    "dreams": []
+  }
+}

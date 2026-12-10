@@ -1,4 +1,5 @@
 import { AgentService } from '@/lib/services/agentService'
+import { isUsableChatMessage, withoutRejectedChatSources } from '@/lib/services/chatHistory'
 import { MessageRepository } from '@/lib/repositories/messageRepository'
 import { MemoryRepository } from '@/lib/repositories/memoryRepository'
 import { DreamWorkspaceRepository } from '@/lib/repositories/dreamWorkspaceRepository'
@@ -125,7 +126,9 @@ function makeEvent(input: Omit<TimelineEventV2, 'themes' | 'participants' | 'evi
 }
 
 function conversationEpisodes(agent: AgentRecord, messages: MessageRecord[]): TimelineEventV2[] {
-  const sorted = [...messages].sort((left, right) => Date.parse(left.timestamp) - Date.parse(right.timestamp))
+  const sorted = messages
+    .filter((message) => message.type !== 'agent' || isUsableChatMessage(message))
+    .sort((left, right) => Date.parse(left.timestamp) - Date.parse(right.timestamp))
   const episodes: MessageRecord[][] = []
   let current: MessageRecord[] = []
 
@@ -472,7 +475,9 @@ export class TimelineService {
       },
       {
         source: 'memory',
-        load: async (agent) => (await MemoryRepository.listByAgent(agent.id, { activeOnly: true, limit: 80 })).map((memory) => makeEvent({
+        load: async (agent) => (await withoutRejectedChatSources(
+          agent.id, await MemoryRepository.listByAgent(agent.id, { activeOnly: true, limit: 80 }),
+        )).map((memory) => makeEvent({
           id: `memory:${memory.id}`,
           agentId: agent.id,
           type: 'memory',

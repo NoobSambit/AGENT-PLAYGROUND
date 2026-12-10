@@ -12,7 +12,7 @@ import { ChatMessageContent } from '@/components/chat/ChatMessageContent'
 import { LibraryInfluenceTrace } from '@/components/library/LibraryInfluenceTrace'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
-import { buildLLMPreferenceHeaders, getClientModelForProvider, LLM_PROVIDER_LABELS } from '@/lib/llm/clientPreference'
+import { buildLLMPreferenceHeaders, LLM_PROVIDER_LABELS } from '@/lib/llm/clientPreference'
 import { useLLMPreferenceStore } from '@/stores/llmPreferenceStore'
 import type {
   CreativeArtifact,
@@ -266,7 +266,8 @@ function EmptyState({ title, copy }: { title: string; copy: string }) {
 
 export function CreativeStudio({ agentId, agentName }: CreativeStudioProps) {
   const selectedProvider = useLLMPreferenceStore((state) => state.provider)
-  const activeModel = useMemo(() => getClientModelForProvider(selectedProvider), [selectedProvider])
+  const activeModel = useLLMPreferenceStore((state) => state.model)
+  const providerLabel = selectedProvider ? LLM_PROVIDER_LABELS[selectedProvider] : 'No provider selected'
 
   const [mode, setMode] = useState<'studio' | 'library'>('studio')
   const [bootstrap, setBootstrap] = useState<CreativeBootstrapPayload | null>(null)
@@ -433,10 +434,9 @@ export function CreativeStudio({ agentId, agentName }: CreativeStudioProps) {
       setGenerating(true)
       setError(null)
       setPublishBlockers(null)
-      const headers = new Headers(buildLLMPreferenceHeaders(selectedProvider, activeModel))
       const response = await fetch(`/api/agents/${agentId}/creative/sessions/${activeSessionId}/generate`, {
         method: 'POST',
-        headers,
+        headers: buildLLMPreferenceHeaders(selectedProvider, activeModel),
       })
       const payload = await parseResponse<CreativeSessionDetail>(response)
       setDetail(payload)
@@ -618,7 +618,7 @@ export function CreativeStudio({ agentId, agentName }: CreativeStudioProps) {
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 shrink-0 xl:hidden">
         <MetricTile icon={LibraryIcon} label="Library" value={mergedLibrary.length} hint="Published pieces" />
         <MetricTile icon={PipelineIcon} label="Sessions" value={bootstrap?.recentSessions.length || 0} hint="Recent runs" />
-        <MetricTile icon={MetricIcon} label="Runtime" value={LLM_PROVIDER_LABELS[selectedProvider]} hint={activeModel} />
+        <MetricTile icon={MetricIcon} label="Selected runtime" value={providerLabel} hint={activeModel ?? 'No model selected'} />
         <MetricTile icon={ArtifactIcon} label="Portfolio" value={bootstrap?.agent.creativeWorks || 0} hint="Total works" />
       </div>
 
@@ -963,11 +963,11 @@ export function CreativeStudio({ agentId, agentName }: CreativeStudioProps) {
             <div className="p-3 text-[10px] space-y-2">
               <div className="flex justify-between">
                 <span className="text-muted-foreground">Provider:</span>
-                <span className="font-bold text-foreground">{LLM_PROVIDER_LABELS[selectedProvider]}</span>
+                <span className="font-bold text-foreground">{providerLabel}</span>
               </div>
               <div className="flex justify-between">
                 <span className="text-muted-foreground">Model:</span>
-                <span className="font-bold text-foreground truncate ml-4">{activeModel}</span>
+                <span className="font-bold text-foreground truncate ml-4">{activeModel ?? 'No model selected'}</span>
               </div>
               <div className="flex justify-between">
                 <span className="text-muted-foreground">Words:</span>

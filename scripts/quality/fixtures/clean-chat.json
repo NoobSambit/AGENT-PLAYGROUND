@@ -1,0 +1,8 @@
+{
+  "messages": {
+    "data": [
+      {"id": "clean-user", "agentId": "control", "type": "user", "content": "Give me blunt feedback. Can I promise 18 loaners if only 12 work?"},
+      {"id": "clean-assistant", "agentId": "control", "type": "agent", "content": "Promise 12 working loaners. Offering 18 would leave six patrons without a device.", "metadata": {"reasoning": "Thinking Process: compare the two counts.", "responseQuality": {"validation": {"pass": true}}}}
+    ]
+  }
+}

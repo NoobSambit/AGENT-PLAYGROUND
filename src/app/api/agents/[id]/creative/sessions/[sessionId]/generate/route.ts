@@ -5,7 +5,8 @@ import {
   writeCreativeSessionToFirestore,
 } from '@/lib/creative/firestoreStore'
 import { getPersistenceMode } from '@/lib/db/persistence'
-import { getProviderInfoForRequest } from '@/lib/llm/requestPreference'
+import { getProviderInfoForRequest, llmRuntimeErrorResponse } from '@/lib/llm/requestPreference'
+import { getLLMExecution } from '@/lib/llm/runtime'
 import { creativityService } from '@/lib/services/creativityService'
 
 export async function POST(
@@ -14,7 +15,7 @@ export async function POST(
 ) {
   try {
     const { id: agentId, sessionId } = await params
-    const providerInfo = getProviderInfoForRequest(request)
+    const providerInfo = await getProviderInfoForRequest(request)
     const detail = await creativityService.generateSession(agentId, sessionId, providerInfo)
 
     if (getPersistenceMode() !== 'postgres') {
@@ -27,8 +28,10 @@ export async function POST(
       }
     }
 
-    return NextResponse.json(detail)
+    return NextResponse.json({ ...detail, execution: getLLMExecution(providerInfo) })
   } catch (error) {
+    const runtimeError = llmRuntimeErrorResponse(error)
+    if (runtimeError) return runtimeError
     console.error('Creative generation error:', error)
     return NextResponse.json(
       { error: error instanceof Error ? error.message : 'Failed to generate creative artifact' },

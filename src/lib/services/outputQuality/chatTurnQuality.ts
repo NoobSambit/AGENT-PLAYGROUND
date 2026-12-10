@@ -1,12 +1,13 @@
-import { HumanMessage, SystemMessage } from '@langchain/core/messages'
+import { AIMessage, HumanMessage, SystemMessage } from '@langchain/core/messages'
 import type { LLMConfig } from '@/lib/langchain/baseChain'
 import { BaseChain } from '@/lib/langchain/baseChain'
+import { getFinalAnswerFailure, hasChatScratch, isLegacyChatFallback, readLLMFinality, type LLMFinality } from '@/lib/llm/finality'
+import { LLMRuntimeError, type LLMCallReceipt } from '@/lib/llm/runtime'
 import { applyFinalQualityGate } from './evaluators'
-import { createPendingTrackedFields } from './contracts'
 import { createValidationReport } from './validators'
 import { detectTextLeakage, OUTPUT_QUALITY_FLAGS } from './flags'
 
-const CHAT_PROMPT_VERSION = 'phase3-chat-quality-v2'
+const CHAT_PROMPT_VERSION = 'phase3-chat-quality-v3'
 const GENERIC_OPENERS = [
   'absolutely',
   'certainly',
@@ -61,6 +62,10 @@ export interface ChatTurnQualityReport {
   promptVersion: string
   rawModelOutput: string
   finalResponse: string
+  accepted: boolean
+  failureCode: string | null
+  finality: LLMFinality
+  execution?: LLMCallReceipt
   repaired: boolean
   repairCount: number
   styleSignals: ChatTurnStyleSignals
@@ -121,84 +126,6 @@ function missingConcreteNextMove(response: string): boolean {
   const hasAction = ACTION_VERB_PATTERN.test(lower)
   const hasTimeframe = TIMEFRAME_PATTERN.test(lower)
   return !hasAction || !hasTimeframe || containsMultipleCompetingMoves(response)
-}
-
-function compressToSingleNextMove(response: string): string {
-  const sentences = response
-    .replace(/\*\*/g, '')
-    .replace(/\b(?:concrete next move|next move|next step|action)\s*:\s*/ig, '')
-    .split(/(?<=[.!?])\s+/)
-    .map((sentence) => sentence.trim())
-    .filter(Boolean)
-
-  if (sentences.length === 0) {
-    return response
-  }
-
-  const diagnosisSentence = sentences.find((sentence) => DIAGNOSIS_LANGUAGE.test(sentence) && !TIMEFRAME_PATTERN.test(sentence))
-    || sentences.find((sentence) => !startsWithGenericOpener(sentence) && sentence.length > 20 && !TIMEFRAME_PATTERN.test(sentence))
-    || sentences.find((sentence) => !startsWithGenericOpener(sentence))
-    || sentences[0]
-  const actionSentence = sentences.find((sentence) => ACTION_VERB_PATTERN.test(sentence) && TIMEFRAME_PATTERN.test(sentence))
-    || sentences.find((sentence) => ACTION_VERB_PATTERN.test(sentence))
-
-  if (!actionSentence) {
-    return response
-  }
-
-  const singleAction = actionSentence
-    .replace(/\b(?:then|afterward|afterwards|and then)\b[\s\S]*$/i, '')
-    .trim()
-  const normalizedAction = /[.!?]$/.test(singleAction) ? singleAction : `${singleAction}.`
-
-  if (diagnosisSentence === actionSentence) {
-    return normalizedAction
-  }
-
-  return `${diagnosisSentence} ${normalizedAction}`.trim()
-}
-
-interface ChatCandidateState {
-  response: string
-  validation: ReturnType<typeof createValidationReport>
-  softWarnings: string[]
-}
-
-function chatCandidatePenalty(candidate: ChatCandidateState, styleSignals: ChatTurnStyleSignals) {
-  let penalty = candidate.validation.hardFailureFlags.length * 20 + candidate.validation.softWarnings.length * 4
-
-  if (styleSignals.concreteNextMoveRequested && candidate.validation.hardFailureFlags.includes(OUTPUT_QUALITY_FLAGS.missingConcreteNextMove)) {
-    penalty += 30
-  }
-
-  if ((styleSignals.bluntFeedbackRequested || styleSignals.diagnosisRequested) && candidate.validation.hardFailureFlags.includes(OUTPUT_QUALITY_FLAGS.ignoredDirectFeedbackRequest)) {
-    penalty += 18
-  }
-
-  if (candidate.validation.hardFailureFlags.includes(OUTPUT_QUALITY_FLAGS.selfMirroringInsteadOfAnswer)) {
-    penalty += 35
-  }
-
-  if (candidate.validation.hardFailureFlags.includes(OUTPUT_QUALITY_FLAGS.genericOpenerViolatesDirectness)) {
-    penalty += 6
-  }
-
-  return penalty
-}
-
-function pickPreferredChatCandidate(candidates: ChatCandidateState[], styleSignals: ChatTurnStyleSignals): ChatCandidateState | null {
-  if (candidates.length === 0) {
-    return null
-  }
-
-  return [...candidates].sort((left, right) => {
-    const penaltyGap = chatCandidatePenalty(left, styleSignals) - chatCandidatePenalty(right, styleSignals)
-    if (penaltyGap !== 0) {
-      return penaltyGap
-    }
-
-    return left.response.length - right.response.length
-  })[0]
 }
 
 function tokenizeForOverlap(text: string): string[] {
@@ -336,7 +263,7 @@ function validateChatResponse(prompt: string, response: string) {
     validatorVersion: CHAT_PROMPT_VERSION,
   })
 
-  return { styleSignals, validation, softWarnings }
+  return { validation, softWarnings }
 }
 
 function buildRepairInstructions(styleSignals: ChatTurnStyleSignals): string[] {
@@ -381,153 +308,103 @@ function buildRepairInstructions(styleSignals: ChatTurnStyleSignals): string[] {
   return instructions
 }
 
-function buildConversationContextBlock(conversationHistory?: Array<{ role: 'user' | 'assistant'; content: string }>): string {
-  const trimmed = (conversationHistory || [])
-    .slice(-4)
-    .map((entry) => `${entry.role === 'user' ? 'User' : 'Assistant'}: ${entry.content.trim()}`)
-    .filter((entry) => entry.length > 0)
-
-  if (trimmed.length === 0) {
-    return 'No recent conversation context provided.'
-  }
-
-  return trimmed.join('\n')
-}
-
 async function rewriteChatReply(params: {
   prompt: string
-  draft: string
   styleSignals: ChatTurnStyleSignals
   llmConfig?: LLMConfig
   conversationHistory?: Array<{ role: 'user' | 'assistant'; content: string }>
-  strictMode?: boolean
+  sourcePrompt?: string
 }) {
-  const contextBlock = buildConversationContextBlock(params.conversationHistory)
-  const strictFormatInstructions = params.strictMode
-    ? [
-        'Write in second person unless the user explicitly asked for first-person rewriting.',
-        'Do not echo the user message as a self-summary.',
-        ...(params.styleSignals.concreteNextMoveRequested
-          ? [
-              'Return exactly 2 short paragraphs.',
-              'Paragraph 1 must name the actual avoidance pattern or root problem directly.',
-              'Paragraph 2 must be exactly one sentence with one concrete next move using a verb, a target, and a timeframe.',
-              'Do not add follow-up steps, after/then clauses, or reflection homework after the main action.',
-            ]
-          : [
-              'Return 2-4 sentences total.',
-              'Name what is weak or avoidant directly instead of rewriting the user message.',
-            ]),
-      ]
-    : []
+  const messages = [
+    new SystemMessage([
+      params.sourcePrompt,
+      'Rewrite one assistant reply for higher surface quality. Compose a complete answer using the same source context and user request.',
+      ...buildRepairInstructions(params.styleSignals).map((line) => `- ${line}`),
+    ].filter(Boolean).join('\n\n')),
+    ...(params.conversationHistory || []).filter(entry => entry.role === 'user' ||
+      (!hasChatScratch(entry.content) && !isLegacyChatFallback(entry.content)))
+      .slice(-10)
+      .map((entry) => entry.role === 'user' ? new HumanMessage(entry.content) : new AIMessage(entry.content)),
+    new HumanMessage(params.prompt),
+  ]
 
-  return BaseChain.getInstance().generateResponse([
-    new SystemMessage(
-      `Rewrite one assistant reply for higher surface quality. Fix the specific issues listed below.\n${buildRepairInstructions(params.styleSignals).map((line) => `- ${line}`).join('\n')}${strictFormatInstructions.length ? `\n${strictFormatInstructions.map((line) => `- ${line}`).join('\n')}` : ''}`
-    ),
-    new HumanMessage(
-      `Recent conversation context:\n${contextBlock}\n\nUser request:\n${params.prompt}\n\nDraft reply (has quality issues):\n${params.draft}\n\nReturn only the repaired reply. Do not explain the changes.`
-    ),
-  ], {
-    ...(params.llmConfig || {}),
-    temperature: params.strictMode ? 0.1 : 0.25,
-    maxTokens: params.strictMode ? 240 : Math.max(220, Math.min(900, params.draft.length + 120)),
+  let execution: LLMCallReceipt | undefined
+  let finality: LLMFinality | undefined
+  const response = await BaseChain.getInstance().generateResponse(messages, {
+    ...params.llmConfig,
+    finalAnswer: true,
+    temperature: 0.2,
+    maxTokens: Math.min(params.llmConfig?.maxTokens ?? 900, 900),
+    timeoutMs: Math.min(params.llmConfig?.timeoutMs ?? 30_000, 30_000),
+    onInvocation: (receipt, outcome) => {
+      execution = receipt
+      finality = outcome
+    },
   })
+  return { response: response.trim(), execution, finality }
+}
+
+function inspectFinalAnswer(prompt: string, response: string, finality?: LLMFinality): {
+  failureCode: string | null
+  validation: ReturnType<typeof createValidationReport>
+  softWarnings: string[]
+} {
+  const transportFailure = getFinalAnswerFailure(response, finality)
+  if (transportFailure) {
+    return {
+      failureCode: transportFailure,
+      validation: createValidationReport({ hardFailureFlags: [transportFailure], validatorVersion: CHAT_PROMPT_VERSION }),
+      softWarnings: [],
+    }
+  }
+  const { validation, softWarnings } = validateChatResponse(prompt, response)
+  return {
+    failureCode: validation.pass ? null : 'LLM_FINAL_ANSWER_INVALID',
+    validation,
+    softWarnings,
+  }
 }
 
 export async function applyChatTurnQualityGate(params: {
   prompt: string
   response: string
+  execution?: LLMCallReceipt
+  finality?: LLMFinality
   llmConfig?: LLMConfig
   conversationHistory?: Array<{ role: 'user' | 'assistant'; content: string }>
+  sourcePrompt?: string
 }): Promise<ChatTurnQualityReport> {
-  const tracked = createPendingTrackedFields({
-    promptVersion: CHAT_PROMPT_VERSION,
-    rawModelOutput: {
-      text: params.response,
-      capturedAt: new Date().toISOString(),
-      promptVersion: CHAT_PROMPT_VERSION,
-      responseFormat: 'chat_markdown_v1',
-    },
-  })
-
-  let finalResponse = params.response.trim()
-  let repaired = false
+  let response = params.response.trim()
+  let execution = params.execution
+  let finality = params.finality
   let repairCount = 0
-  const candidates: ChatCandidateState[] = []
-  let { styleSignals, validation, softWarnings } = validateChatResponse(params.prompt, finalResponse)
-  candidates.push({
-    response: finalResponse,
-    validation,
-    softWarnings,
-  })
+  const styleSignals = detectStyleSignals(params.prompt)
+  let { failureCode, validation, softWarnings } = inspectFinalAnswer(params.prompt, response, finality)
 
-  if (!validation.pass) {
-    const repairedResponse = await rewriteChatReply({
-      prompt: params.prompt,
-      draft: finalResponse,
-      styleSignals,
-      llmConfig: params.llmConfig,
-      conversationHistory: params.conversationHistory,
-    })
-
-    if (repairedResponse.trim()) {
-      finalResponse = repairedResponse.trim()
-      repaired = true
-      repairCount = 1
-      ;({ styleSignals, validation, softWarnings } = validateChatResponse(params.prompt, finalResponse))
-      candidates.push({
-        response: finalResponse,
-        validation,
-        softWarnings,
+  if (failureCode) {
+    repairCount = 1
+    try {
+      const repair = await rewriteChatReply({
+        prompt: params.prompt,
+        styleSignals,
+        llmConfig: params.llmConfig,
+        conversationHistory: params.conversationHistory,
+        sourcePrompt: params.sourcePrompt,
       })
-    }
-  }
-
-  if (!validation.pass && (styleSignals.bluntFeedbackRequested || styleSignals.diagnosisRequested || styleSignals.concreteNextMoveRequested)) {
-    const stricterRepair = await rewriteChatReply({
-      prompt: params.prompt,
-      draft: finalResponse,
-      styleSignals,
-      llmConfig: params.llmConfig,
-      conversationHistory: params.conversationHistory,
-      strictMode: true,
-    })
-
-    if (stricterRepair.trim()) {
-      finalResponse = stricterRepair.trim()
-      repaired = true
-      repairCount = Math.max(repairCount, 2)
-      ;({ styleSignals, validation, softWarnings } = validateChatResponse(params.prompt, finalResponse))
-      candidates.push({
-        response: finalResponse,
-        validation,
-        softWarnings,
-      })
-    }
-  }
-
-  if (!validation.pass && styleSignals.concreteNextMoveRequested) {
-    const compressedReply = compressToSingleNextMove(finalResponse)
-    if (compressedReply.trim() && compressedReply.trim() !== finalResponse) {
-      finalResponse = compressedReply.trim()
-      repaired = true
-      repairCount = Math.max(repairCount, 2)
-      ;({ styleSignals, validation, softWarnings } = validateChatResponse(params.prompt, finalResponse))
-      candidates.push({
-        response: finalResponse,
-        validation,
-        softWarnings,
-      })
-    }
-  }
-
-  if (!validation.pass) {
-    const preferredCandidate = pickPreferredChatCandidate(candidates, styleSignals)
-    if (preferredCandidate && preferredCandidate.response !== finalResponse) {
-      finalResponse = preferredCandidate.response
-      validation = preferredCandidate.validation
-      softWarnings = preferredCandidate.softWarnings
+      response = repair.response
+      execution = repair.execution
+      finality = repair.finality
+      const inspected = inspectFinalAnswer(params.prompt, response, finality)
+      failureCode = inspected.failureCode
+      validation = inspected.validation
+      softWarnings = inspected.softWarnings
+    } catch (error) {
+      if (!(error instanceof LLMRuntimeError)) throw error
+      failureCode = error.code
+      validation = createValidationReport({ hardFailureFlags: [error.code], validatorVersion: CHAT_PROMPT_VERSION })
+      softWarnings = []
+      execution = undefined
+      finality = undefined
     }
   }
 
@@ -551,11 +428,16 @@ export async function applyChatTurnQualityGate(params: {
     },
   })
 
+  const finalResponse = gate.pass ? response : ''
   return {
-    promptVersion: tracked.promptVersion || CHAT_PROMPT_VERSION,
-    rawModelOutput: tracked.rawModelOutput?.text || params.response,
+    promptVersion: CHAT_PROMPT_VERSION,
+    rawModelOutput: finalResponse,
     finalResponse,
-    repaired,
+    accepted: gate.pass,
+    failureCode: gate.pass ? null : failureCode ?? 'LLM_FINAL_ANSWER_INVALID',
+    finality: finality ?? readLLMFinality('ollama'),
+    execution,
+    repaired: gate.pass && repairCount > 0,
     repairCount,
     styleSignals,
     validation,

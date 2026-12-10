@@ -171,7 +171,13 @@ These stay available for compatibility, but the newer arena and scenario routes 
 - `GET /api/llm`
 - `POST /api/llm`
 
-These routes expose or update the client-visible provider preference used by the UI. The server still resolves the actual provider from request preference plus configured availability.
+`GET /api/llm` reports the selected pair and the inventory for Gemini, Groq, and Ollama. Each inventory item includes `provider`, its default `model`, `available`, `models`, and any availability error. The browser saves its selection in local storage and the `llm_provider` and `llm_model` cookies. A generation caller can send the pair using `x-llm-provider` and `x-llm-model` headers. A provider header without a model header asks for that provider's default.
+
+`POST /api/llm` is the compatibility generation endpoint. Standard JSON responses and terminal SSE events report `execution.requested`, `execution.resolved`, `execution.executed`, and `execution.calls`. Each call gives the attempted provider and model and any confirmed execution identity. A Gemini quota failure followed by a successful Groq call retains both attempts. Chat and structured generation use the same receipt shape.
+
+Model selection errors include `code`, `error`, and the available execution receipt. An explicit missing Ollama tag returns 409. An empty inventory or an unreachable server returns 503. A Chat invocation or validation failure returns a retryable failure with the saved user message when available. A complete answer from a successful provider fallback carries the actual provider and model.
+
+For Chat, send a stable `turnId` in the request body or an `Idempotency-Key` header. A failure records the prompt and its retry state. A completed key replays the stored user and assistant messages. Chat completion checks run before emission on the compatibility SSE route. Its terminal event carries the selected execution receipt or a safe error.
 
 ## Quality And Error Conventions
 

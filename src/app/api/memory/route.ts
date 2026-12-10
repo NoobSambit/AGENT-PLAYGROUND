@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from 'next/server'
 import { MemoryService } from '@/lib/services/memoryService'
 import { CreateMemoryData, UpdateMemoryData } from '@/types/database'
 import { generateText } from '@/lib/llm/provider'
-import { getProviderInfoForRequest } from '@/lib/llm/requestPreference'
+import { getProviderInfoForRequest, llmRuntimeErrorResponse } from '@/lib/llm/requestPreference'
 
 interface MemoryRequest {
   action: 'get' | 'getRelevant' | 'summarize' | 'delete' | 'getStats' | 'create' | 'update'
@@ -103,14 +103,7 @@ async function handleSummarize(
       )
     }
 
-    const providerInfo = getProviderInfoForRequest(request)
-
-    if (!providerInfo) {
-      return NextResponse.json(
-        { error: 'LLM provider not configured' },
-        { status: 500 }
-      )
-    }
+    const providerInfo = await getProviderInfoForRequest(request)
 
     const memoriesText = body.memories
       .sort((a, b) => b.importance - a.importance) // Most important first
@@ -127,7 +120,7 @@ ${memoriesText}
 
 Please provide a concise summary that captures the key information, patterns, and insights from these memories. Focus on what would be most relevant for the AI agent to remember about user preferences, interaction patterns, and important facts.`
 
-    const { content: summary } = await generateText({
+    const { content: summary, execution } = await generateText({
       messages: [
         { role: 'system', content: 'You are a helpful assistant that summarizes memories for AI agents.' },
         { role: 'user', content: prompt }
@@ -137,8 +130,10 @@ Please provide a concise summary that captures the key information, patterns, an
       providerInfo,
     })
 
-    return NextResponse.json({ summary: summary || 'Unable to generate summary' })
+    return NextResponse.json({ summary: summary || 'Unable to generate summary', execution })
   } catch (error) {
+    const runtimeError = llmRuntimeErrorResponse(error)
+    if (runtimeError) return runtimeError
     console.error('Summarization error:', error)
     return NextResponse.json(
       { error: 'Failed to summarize memories' },

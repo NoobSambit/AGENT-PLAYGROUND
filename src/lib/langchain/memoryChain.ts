@@ -1,5 +1,6 @@
 import { BaseMessage, SystemMessage } from '@langchain/core/messages'
 import { MemoryService } from '@/lib/services/memoryService'
+import { withoutRejectedChatSources } from '@/lib/services/chatHistory'
 import { MemoryRecord } from '@/types/database'
 
 export interface MemoryChainConfig {
@@ -146,7 +147,7 @@ export class MemoryChain {
       const semanticMemories = (await Promise.all(
         semanticTypes.map((type) => MemoryService.getMemoriesByType(this.config.agentId, type))
       )).flat()
-      const recentMemories = await MemoryService.getRecentMemories(this.config.agentId, maxMemories)
+      const recentMemories = await MemoryService.getRecentMemories(this.config.agentId, maxMemories * 2)
 
       const filteredFacts = semanticMemories
         .filter((memory) => memory.importance >= 6 && memory.isActive !== false)
@@ -174,7 +175,7 @@ export class MemoryChain {
         merged.findIndex((candidate) => candidate.id === memory.id) === index
       ))
 
-      return deduped.slice(0, maxMemories)
+      return (await withoutRejectedChatSources(this.config.agentId, deduped)).slice(0, maxMemories)
     } catch (error) {
       console.error('Error getting relevant memories:', error)
       return []

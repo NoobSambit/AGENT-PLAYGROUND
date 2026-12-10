@@ -14,7 +14,7 @@ import {
   writeArenaEventToFirestore,
   writeArenaRunToFirestore,
 } from '@/lib/arena/firestoreStore'
-import { resolveProviderInfoModel } from '@/lib/llm/ollama'
+import { resolveProviderInfoModel } from '@/lib/llm/runtime'
 import { AgentService } from '@/lib/services/agentService'
 import { LibraryCandidateExtractor } from '@/lib/services/libraryCandidateExtractor'
 import { relationshipOrchestrator } from '@/lib/services/relationshipOrchestrator'

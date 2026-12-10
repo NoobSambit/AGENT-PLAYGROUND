@@ -2,9 +2,12 @@ import { desc, eq } from 'drizzle-orm'
 import { buildMessageRenderData } from '@/lib/chat/rendering'
 import { getDb } from '@/lib/db/client'
 import { generateId } from '@/lib/db/utils'
-import { messages, memories } from '@/lib/db/schema'
+import { memories } from '@/lib/db/schema'
+import { isUsableChatMessage, withoutRejectedChatSources } from '@/lib/services/chatHistory'
+import { MessageRepository } from '@/lib/repositories/messageRepository'
 import type { LLMProviderInfo } from '@/lib/llmConfig'
 import { generateText } from '@/lib/llm/provider'
+import { resolveProviderInfoModel } from '@/lib/llm/runtime'
 import { CreativeStudioRepository } from '@/lib/repositories/creativeStudioRepository'
 import { FeatureContentRepository } from '@/lib/repositories/featureContentRepository'
 import { LibraryCandidateExtractor } from '@/lib/services/libraryCandidateExtractor'
@@ -497,6 +500,9 @@ class CreativityService {
       throw new Error('LLM provider not configured')
     }
 
+    const runtime = await resolveProviderInfoModel(providerInfo)
+    providerInfo = runtime
+
     const agent = await AgentService.getAgentById(agentId)
     if (!agent) {
       throw new Error('Agent not found')
@@ -588,7 +594,7 @@ class CreativityService {
       tone: existing.normalizedBrief.tone,
       audience: existing.normalizedBrief.audience,
       llmResponse: draftResponse.content,
-      providerInfo,
+      providerInfo: draftResponse.providerInfo,
       version: 1,
       status: 'draft',
       artifactRole: 'draft',
@@ -604,6 +610,7 @@ class CreativityService {
         ? `Generated normalized draft "${finalArtifact.title}".`
         : 'Generated a draft, but normalization or validation blocked it from review.',
       payload: {
+        execution: draftResponse.execution,
         artifactId: finalArtifact.id,
         wordCount: finalArtifact.wordCount,
         normalization: finalArtifact.normalization,
@@ -612,6 +619,7 @@ class CreativityService {
       createdAt: new Date().toISOString(),
     })
 
+    const draftEvaluationStart = runtime.calls.length
     let evaluation = draftResult.validation.pass
       ? await this.evaluateArtifact(agent, existing.normalizedBrief, contextPacket, finalArtifact, providerInfo)
       : this.createBlockedEvaluation(finalArtifact.validation)
@@ -622,6 +630,7 @@ class CreativityService {
       status: 'completed',
       summary: evaluation.evaluatorSummary,
       payload: {
+        execution: runtime.calls[draftEvaluationStart] ?? null,
         artifactId: finalArtifact.id,
         evaluation,
       },
@@ -662,7 +671,7 @@ class CreativityService {
         tone: existing.normalizedBrief.tone,
         audience: existing.normalizedBrief.audience,
         llmResponse: revisionResponse.content,
-        providerInfo,
+        providerInfo: revisionResponse.providerInfo,
         version: 2,
         status: 'revised',
         artifactRole: 'repair',
@@ -702,6 +711,8 @@ class CreativityService {
           ? 'Repair pass improved the creative draft enough for final review.'
           : 'Repair pass still failed normalization, validation, or the creative quality gate.',
         payload: {
+          execution: revisionResponse.execution,
+          evaluationExecution: runtime.calls.at(-1) === revisionResponse.execution ? null : runtime.calls.at(-1),
           artifactId: evaluatedRepairArtifact.id,
           evaluation,
           normalization: evaluatedRepairArtifact.normalization,
@@ -763,6 +774,7 @@ class CreativityService {
         ? 'Creative artifact passed normalization, validation, and evaluation and is ready to publish.'
         : 'Creative artifact failed normalization, validation, or evaluation and is blocked from publish.',
       payload: {
+        executionCalls: [...runtime.calls],
         artifactId: finalArtifact.id,
         evaluation,
         validation: finalArtifact.validation,
@@ -1764,32 +1776,19 @@ class CreativityService {
   }
 
   private async listRecentMessages(agentId: string): Promise<MessageRecord[]> {
-    const rows = await getDb().query.messages.findMany({
-      where: eq(messages.agentId, agentId),
-      orderBy: desc(messages.timestamp),
-      limit: 3,
-    })
-
-    return rows.map((row) => ({
-      id: row.id,
-      agentId: row.agentId,
-      content: row.content,
-      type: row.type as MessageRecord['type'],
-      timestamp: row.timestamp,
-      roomId: row.roomId || undefined,
-      metadata: row.metadata || undefined,
-      userId: row.userId || undefined,
-    }))
+    return (await MessageRepository.listRecentByAgentId(agentId, 12))
+      .filter(isUsableChatMessage)
+      .slice(0, 3)
   }
 
   private async listRecentMemories(agentId: string): Promise<MemoryRecord[]> {
     const rows = await getDb().query.memories.findMany({
       where: eq(memories.agentId, agentId),
       orderBy: desc(memories.timestamp),
-      limit: 3,
+      limit: 12,
     })
 
-    return rows.map((row) => ({
+    const recent = rows.map((row): MemoryRecord => ({
       id: row.id,
       agentId: row.agentId,
       type: row.type as MemoryRecord['type'],
@@ -1800,11 +1799,13 @@ class CreativityService {
       context: row.context,
       origin: row.origin as MemoryRecord['origin'],
       linkedMessageIds: row.linkedMessageIds || [],
+      evidenceRefs: row.evidenceRefs || [],
       metadata: row.metadata || undefined,
       userId: row.userId || undefined,
       isActive: row.isActive,
       timestamp: row.timestamp,
     }))
+    return (await withoutRejectedChatSources(agentId, recent)).slice(0, 3)
   }
 }
 

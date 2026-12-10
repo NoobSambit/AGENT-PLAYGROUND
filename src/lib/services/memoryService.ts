@@ -1,3 +1,4 @@
+import { withoutRejectedChatSources } from './chatHistory'
 import {
   collection,
   deleteDoc,
@@ -740,7 +741,8 @@ export class MemoryService {
         return []
       }
 
-      const memories = await this.listConsoleMemories(agentId, { limit: 200 })
+      const candidates = await this.listConsoleMemories(agentId, { limit: 200 })
+      const memories = await withoutRejectedChatSources(agentId, candidates)
       const queryWords = trimmedQueryWords(trimmedQuery)
       const themeQuery = queryWords.some((word) => ['theme', 'themes', 'writing', 'creative', 'creativity', 'motif', 'motifs', 'imagery', 'aesthetic', 'taste'].includes(word))
       const { MemoryGraphService } = await import('./memoryGraphService')

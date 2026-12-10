@@ -38,7 +38,6 @@ import { LLMProviderToggle } from '@/components/llm/LLMProviderToggle'
 import { LibraryInfluenceTrace } from '@/components/library/LibraryInfluenceTrace'
 import {
   buildLLMPreferenceHeaders,
-  getClientModelForProvider,
   LLM_PROVIDER_LABELS,
   normalizeLLMProvider,
 } from '@/lib/llm/clientPreference'
@@ -320,6 +319,8 @@ async function parseResponse<T>(response: Response): Promise<T> {
 export default function SimulationPage() {
   const { agents, loading: loadingAgents, fetchAgents } = useAgentStore()
   const selectedProvider = useLLMPreferenceStore((state) => state.provider)
+  const selectedModel = useLLMPreferenceStore((state) => state.model)
+  const loadInventory = useLLMPreferenceStore((state) => state.loadInventory)
   const eventsEndRef = useRef<HTMLDivElement>(null)
 
   const [runs, setRuns] = useState<ArenaRunSummary[]>([])
@@ -358,8 +359,8 @@ export default function SimulationPage() {
   const isRecovery = selectedRun?.status === 'failed' || selectedRun?.status === 'cancelled'
   const isSetup = !selectedRun || isDraft
   const isSynced = isRunning && latestEvent && (latestEvent.kind === 'round_summary' || latestEvent.kind === 'score_update')
-  const runtimeProvider = normalizeLLMProvider(selectedRun?.provider || selectedRun?.config.provider) || selectedProvider
-  const runtimeModel = selectedRun?.model || selectedRun?.config.model || getClientModelForProvider(runtimeProvider)
+  const runtimeProvider = isSetup ? selectedProvider : normalizeLLMProvider(selectedRun?.provider || selectedRun?.config.provider)
+  const runtimeModel = isSetup ? selectedModel : selectedRun?.model || selectedRun?.config.model
 
   const activeHeadDirective = useMemo(() => getLatestEvent(runEvents, ['head_directive']), [runEvents])
   const currentQueue = useMemo(() => getCurrentQueue(selectedRun, runEvents), [selectedRun, runEvents])
@@ -416,15 +417,16 @@ export default function SimulationPage() {
   }, [])
 
   useEffect(() => { void loadRuns() }, [loadRuns])
+  useEffect(() => { void loadInventory() }, [loadInventory])
   useEffect(() => { if (selectedRunId) void loadRunDetail(selectedRunId) }, [loadRunDetail, selectedRunId])
   useEffect(() => {
-    if (!selectedRun || selectedRun.status !== 'running') return
+    if (!selectedRun || (selectedRun.status !== 'running' && !launching)) return
     const id = window.setInterval(() => {
       void loadRunDetail(selectedRun.id, true)
       void loadRuns(true)
     }, 1500)
     return () => window.clearInterval(id)
-  }, [loadRunDetail, loadRuns, selectedRun])
+  }, [launching, loadRunDetail, loadRuns, selectedRun])
 
   useEffect(() => {
     if (!selectedRun) return
@@ -533,10 +535,9 @@ export default function SimulationPage() {
     }
     setUiError(null)
     setLaunching(true)
-    setDetail((current) => current ? { ...current, run: { ...current.run, status: 'running', latestStage: 'opening' } } : current)
     void fetch(`/api/arena/runs/${selectedRun.id}/execute`, {
       method: 'POST',
-      headers: buildLLMPreferenceHeaders(selectedProvider, getClientModelForProvider(selectedProvider)),
+      headers: buildLLMPreferenceHeaders(selectedProvider, selectedModel),
     })
       .then(async (response) => {
         const payload = await parseResponse<ArenaDetailResponse>(response)
@@ -698,8 +699,8 @@ export default function SimulationPage() {
                 events={runEvents}
                 latestEvent={latestEvent}
                 activeSpeaker={activeSpeaker}
-                providerLabel={LLM_PROVIDER_LABELS[runtimeProvider]}
-                model={runtimeModel}
+                providerLabel={runtimeProvider ? LLM_PROVIDER_LABELS[runtimeProvider] : 'None recorded'}
+                model={runtimeModel ?? (isSetup ? 'No model selected' : 'None recorded')}
                 degradedEventCount={degradedEventCount}
               />
             )}
@@ -1266,7 +1267,7 @@ function DraftSetup(props: {
           <Panel title="Execution Setup">
             <div className="space-y-3">
               <div>
-                <div className={labelClass}>Provider</div>
+                <div className={labelClass}>Model selection</div>
                 <div className="mt-2"><LLMProviderToggle compact /></div>
               </div>
               <SettingRow label="Rounds">

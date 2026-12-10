@@ -1,6 +1,8 @@
 import { tool } from '@langchain/core/tools'
+import { HumanMessage, SystemMessage } from '@langchain/core/messages'
 import { BaseChain } from './baseChain'
 import type { LLMConfig } from './baseChain'
+import { getFinalAnswerFailure, type LLMFinality } from '@/lib/llm/finality'
 
 export class ToolExecutor {
   private agentId: string
@@ -9,6 +11,21 @@ export class ToolExecutor {
   constructor(agentId: string) {
     this.agentId = agentId
     this.baseChain = BaseChain.getInstance()
+  }
+
+  private async generateToolResponse(system: string, prompt: string, config: LLMConfig): Promise<string> {
+    let finality: LLMFinality | undefined
+    const response = await this.baseChain.generateResponse([
+      new SystemMessage(system),
+      new HumanMessage(prompt),
+    ], {
+      ...config,
+      onInvocation: (receipt, outcome) => {
+        finality = outcome
+        config.onInvocation?.(receipt, outcome)
+      },
+    })
+    return config.finalAnswer && getFinalAnswerFailure(response, finality) ? '' : response
   }
 
   // SummarizerTool: Summarizes long text or conversations
@@ -28,12 +45,7 @@ ${text}
 
 Focus on the key points and main ideas.`
 
-      const response = await this.baseChain.generateResponse([
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        { role: 'system', content: 'You are a helpful summarizer.' } as any,
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        { role: 'user', content: prompt } as any
-      ], {
+      const response = await this.generateToolResponse('You are a helpful summarizer.', prompt, {
         ...(options?.llmConfig || {}),
         temperature: 0.3,
         maxTokens: 200
@@ -41,6 +53,7 @@ Focus on the key points and main ideas.`
 
       return (response || '').trim()
     } catch (error) {
+      if (options?.llmConfig?.finalAnswer) throw error
       console.error('Error in summarizer tool:', error)
       return null
     }
@@ -55,12 +68,7 @@ ${text}
 
 Return only the keywords as a comma-separated list. Focus on nouns, technical terms, and important concepts.`
 
-      const response = await this.baseChain.generateResponse([
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        { role: 'system', content: 'You are a keyword extraction specialist.' } as any,
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        { role: 'user', content: prompt } as any
-      ], {
+      const response = await this.generateToolResponse('You are a keyword extraction specialist.', prompt, {
         ...(llmConfig || {}),
         temperature: 0.2,
         maxTokens: 100
@@ -74,6 +82,7 @@ Return only the keywords as a comma-separated list. Focus on nouns, technical te
 
       return keywords
     } catch (error) {
+      if (llmConfig?.finalAnswer) throw error
       console.error('Error in keyword extractor tool:', error)
       return []
     }
@@ -103,19 +112,15 @@ ${text}
 
 Make the response more aligned with the agent's character while keeping the same meaning.`
 
-      const response = await this.baseChain.generateResponse([
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        { role: 'system', content: 'You are a persona adjustment specialist.' } as any,
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        { role: 'user', content: prompt } as any
-      ], {
+      const response = await this.generateToolResponse('You are a persona adjustment specialist.', prompt, {
         ...(llmConfig || {}),
         temperature: 0.4,
         maxTokens: Math.max(text.length, 200)
       })
 
-      return response.trim()
+      return response.trim() || text
     } catch (error) {
+      if (llmConfig?.finalAnswer) throw error
       console.error('Error in persona adjuster tool:', error)
       return text // Return original text if adjustment fails
     }

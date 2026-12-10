@@ -25,6 +25,20 @@ The Linux regression suite runs the real npm entry point in a pseudo-terminal, s
 node --test scripts/dev-with-db.test.mjs
 ```
 
+## Output-quality regression suites
+
+```bash
+npm run quality:verify-fixes -- --through=1
+```
+
+The command runs registered suites from Step 01 through the requested step in order. Its output counts attempted, evaluated, skipped, passed, and failed cases per step. A missing suite, zero evaluated cases, a skipped or todo case, or a failed assertion produces a nonzero exit. Register each new suite in `scripts/quality/verify-fixes.mjs` as its step lands.
+
+Step 01 runs with Node.js and npm using the checked-in synthetic audit bundles. It checks detection of the historical Chat failures, a clean reply, and the historical artifact coverage gap. The handoff records the fixture results and the original audit evidence. [Step 01 verification](../manual-test-reports/output-quality-2026-12-08/07-implementation-handoff.md#step-01-verification)
+
+`npm run quality:verify-fixes -- --through=2` adds the HTTP model-selection suite. It uses installed npm dependencies, local PostgreSQL binaries, a disposable cluster, and loopback provider fixtures. Run it as a non-root user with `initdb` and `postgres` available through `pg_config` or on PATH. [Step 02 verification](../manual-test-reports/output-quality-2026-12-08/07-implementation-handoff.md#step-02-verification)
+
+`npm run quality:verify-fixes -- --through=3` adds Chat admission, retry, and transaction recovery. It reads back the disposable PostgreSQL state and drives the Chat, Creative, Timeline, and compatibility SSE routes. [Step 03 verification](../manual-test-reports/output-quality-2026-12-08/07-implementation-handoff.md#step-03-verification)
+
 ## Persistence Rules
 
 - Add new persisted features through repositories and services first.

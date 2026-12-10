@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { MessageService } from '@/lib/services/messageService'
+import { forPublicChatMessage } from '@/lib/services/chatHistory'
 import { CreateMessageData } from '@/types/database'
 
 // GET /api/messages - Fetch messages (optionally filtered by room or agent)
@@ -22,7 +23,7 @@ export async function GET(request: NextRequest) {
 
     return NextResponse.json({
       success: true,
-      data: messages
+      data: messages.map(forPublicChatMessage)
     })
   } catch (error) {
     console.error('Failed to fetch messages:', error)
@@ -57,7 +58,7 @@ export async function POST(request: NextRequest) {
 
     return NextResponse.json({
       success: true,
-      data: newMessage
+      data: forPublicChatMessage(newMessage)
     }, { status: 201 })
   } catch (error) {
     console.error('Failed to create message:', error)

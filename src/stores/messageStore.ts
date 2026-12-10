@@ -41,7 +41,9 @@ export const useMessageStore = create<MessageState>()(
       setMessages: (messages) => set({ messages }),
 
       addMessage: (message) => set((state) => ({
-        messages: [...state.messages, message]
+        messages: state.messages.some((existing) => existing.id === message.id)
+          ? state.messages.map((existing) => existing.id === message.id ? message : existing)
+          : [...state.messages, message],
       })),
 
       setCurrentRoom: (roomId) => set({ currentRoomId: roomId }),

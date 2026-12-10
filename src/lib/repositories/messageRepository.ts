@@ -1,5 +1,5 @@
-import { asc, desc, eq } from 'drizzle-orm'
-import { getDb } from '@/lib/db/client'
+import { asc, desc, eq, inArray, sql } from 'drizzle-orm'
+import { getDb, withPostgresTransaction } from '@/lib/db/client'
 import { messages } from '@/lib/db/schema'
 import { asIsoString } from '@/lib/db/utils'
 import type { MessageRecord } from '@/types/database'
@@ -20,6 +20,13 @@ function mapMessageRow(row: MessageRow): MessageRecord {
 }
 
 export class MessageRepository {
+  static withChatLock<T>(agentId: string, operation: () => Promise<T>): Promise<T> {
+    return withPostgresTransaction(async () => {
+      await getDb().execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${`chat:${agentId}`}, 0))`)
+      return operation()
+    })
+  }
+
   static async getById(id: string): Promise<MessageRecord | null> {
     const row = await getDb().query.messages.findFirst({
       where: eq(messages.id, id),
@@ -38,6 +45,21 @@ export class MessageRepository {
       .from(messages)
       .where(eq(messages.agentId, agentId))
       .orderBy(asc(messages.timestamp))
+    return rows.map(mapMessageRow)
+  }
+
+  static async listRecentByAgentId(agentId: string, limit: number): Promise<MessageRecord[]> {
+    const rows = await getDb().query.messages.findMany({
+      where: eq(messages.agentId, agentId),
+      orderBy: [desc(messages.timestamp), desc(messages.id)],
+      limit,
+    })
+    return rows.map(mapMessageRow)
+  }
+
+  static async listByIds(ids: string[]): Promise<MessageRecord[]> {
+    if (!ids.length) return []
+    const rows = await getDb().select().from(messages).where(inArray(messages.id, ids))
     return rows.map(mapMessageRow)
   }
 

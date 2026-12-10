@@ -11,7 +11,7 @@ import { MentorshipService } from '@/lib/services/mentorshipService'
 import { relationshipOrchestrator } from '@/lib/services/relationshipOrchestrator'
 import { AgentRecord, MentorshipFocus } from '@/types/database'
 import { generateText } from '@/lib/llm/provider'
-import { getProviderInfoForRequest } from '@/lib/llm/requestPreference'
+import { getProviderInfoForRequest, llmRuntimeErrorResponse } from '@/lib/llm/requestPreference'
 
 async function getRequiredAgent(agentId: string): Promise<AgentRecord | null> {
   return AgentService.getAgentById(agentId)
@@ -93,7 +93,6 @@ export async function GET(request: NextRequest) {
 export async function POST(request: NextRequest) {
   try {
     const body = await request.json()
-    const providerInfo = getProviderInfoForRequest(request)
     const { action } = body
 
     // Create new mentorship
@@ -363,12 +362,7 @@ export async function POST(request: NextRequest) {
       const prompt = MentorshipService.generateSessionPrompt(mentorship, mentor, mentee, topic)
 
       // Call LLM to generate lesson content
-      if (!providerInfo) {
-        return NextResponse.json(
-          { error: 'LLM provider not configured' },
-          { status: 500 }
-        )
-      }
+      const providerInfo = await getProviderInfoForRequest(request)
 
       const { content: lessonContent } = await generateText({
         messages: [{ role: 'user', content: prompt }],
@@ -409,6 +403,8 @@ export async function POST(request: NextRequest) {
       { status: 400 }
     )
   } catch (error) {
+    const runtimeError = llmRuntimeErrorResponse(error)
+    if (runtimeError) return runtimeError
     console.error('Mentorship API error:', error)
     return NextResponse.json(
       { error: 'Failed to process mentorship request' },

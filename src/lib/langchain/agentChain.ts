@@ -10,6 +10,8 @@ import { dreamService } from '@/lib/services/dreamService'
 import { AgentRecord, EmotionalProfile, EmotionalState } from '@/types/database'
 import { BaseMessage } from '@langchain/core/messages'
 import type { ChatTurnQualityReport } from '@/lib/services/outputQuality/chatTurnQuality'
+import { LEGACY_AGENT_FALLBACK_REPLIES, type LLMFinality } from '@/lib/llm/finality'
+import { executionFailure, LLMRuntimeError, resolveLLMRuntime, type LLMCallReceipt } from '@/lib/llm/runtime'
 
 export interface AgentChainConfig {
   agentId: string
@@ -27,6 +29,10 @@ export interface AgentResponse {
   memoryUsed?: number
   personalityAnalyses?: TraitAnalysis[]
   qualityGate?: ChatTurnQualityReport
+  execution?: LLMCallReceipt
+  finality?: LLMFinality
+  sourcePrompt?: string
+  failure?: LLMRuntimeError
 }
 
 interface AgentRuntimeOverrides {
@@ -117,64 +123,63 @@ export class AgentChain {
     llmConfig?: LLMConfig,
     runtimeOverrides?: AgentRuntimeOverrides
   ): Promise<AgentResponse> {
+    let config = llmConfig
     try {
+      config = await this.resolveConfig(llmConfig)
+
       // Load agent information
       const agent = await AgentService.getAgentById(this.config.agentId)
       if (!agent) {
         throw new Error(`Agent ${this.config.agentId} not found`)
       }
 
-      // Type assertion for agent data
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      const agentData = agent as any
-
       // Refresh cross-turn memory cache so newly persisted memories are available immediately.
       this.memoryChain.clearCache()
       const memoryMessages = await this.memoryChain.loadMemory()
 
       // Create system prompt with agent personality and memory
-      const systemPrompt = await this.createSystemPrompt(agentData, memoryMessages, userInput, runtimeOverrides)
+      const systemPrompt = await this.createSystemPrompt(agent, memoryMessages, userInput, runtimeOverrides)
 
       // Check if tools should be used
       const shouldUseTools = this.config.enableTools &&
-        this.shouldUseTools(userInput)
+        this.shouldUseTools(userInput) &&
+        (!config.finalAnswer || this.isSummaryRequest(userInput) || this.isKeywordRequest(userInput))
+      const result: AgentResponse = shouldUseTools
+        ? await this.useTools(userInput, agent, memoryMessages, config, { systemPrompt, conversationHistory })
+        : await this.generateDirectResponse(systemPrompt, conversationHistory, userInput, config)
 
-      // Generate response with optional tool usage
-      let response: string
-      let toolsUsed: string[] = []
-      let reasoning = ''
-
-      if (shouldUseTools) {
-        const toolResult = await this.useTools(userInput, agentData, memoryMessages, llmConfig)
-        response = toolResult.response
-        toolsUsed = toolResult.toolsUsed || []
-        reasoning = toolResult.reasoning || ''
-      } else {
-        response = await this.generateDirectResponse(
-          systemPrompt,
-          conversationHistory,
-          userInput,
-          llmConfig
-        )
-      }
-
-      const personalityAnalyses = this.config.enablePersonality
-        ? await this.collectPersonalityAnalyses(userInput, response, agentData)
-        : []
+      const personalityAnalyses = config.finalAnswer
+        ? []
+        : await this.analyzeAcceptedResponse(userInput, result.response)
 
       return {
-        response,
-        reasoning,
-        toolsUsed,
+        ...result,
+        reasoning: result.reasoning || '',
+        toolsUsed: result.toolsUsed || [],
         memoryUsed: memoryMessages.length,
         personalityAnalyses,
+        ...(config.finalAnswer ? { sourcePrompt: systemPrompt } : {}),
       }
 
     } catch (error) {
+      if (config?.finalAnswer) {
+        const message = 'The model request failed. Retry or choose another model.'
+        const failure = error instanceof LLMRuntimeError
+          ? error
+          : config.runtime
+            ? executionFailure(config.runtime, 'LLM_INVOCATION_FAILED', message)
+            : new LLMRuntimeError('LLM_INVOCATION_FAILED', 502, message, {
+              requested: { provider: config.provider ?? null, model: config.model ?? null },
+              resolved: null,
+              executed: null,
+              calls: [],
+            })
+        return { response: '', failure }
+      }
       console.error('Error in agent chain:', error)
 
       // Fallback to simple response if LangChain fails
-      return this.getFallbackResponse()
+      return this.getFallbackResponse(error)
     }
   }
 
@@ -185,7 +190,12 @@ export class AgentChain {
     llmConfig?: LLMConfig,
     runtimeOverrides?: AgentRuntimeOverrides
   ): Promise<AgentResponse> {
+    if (llmConfig?.finalAnswer) {
+      return this.generateResponse(userInput, conversationHistory, llmConfig, runtimeOverrides)
+    }
     try {
+      const config = await this.resolveConfig(llmConfig)
+
       // Load agent information
       const agent = await AgentService.getAgentById(this.config.agentId)
       if (!agent) {
@@ -207,15 +217,17 @@ export class AgentChain {
       const shouldUseTools = this.config.enableTools &&
         this.shouldUseTools(userInput)
 
-      let fullResponse = ''
+      let fullResponse: string
+      let execution: LLMCallReceipt | undefined
       let toolsUsed: string[] = []
       let reasoning = ''
 
       if (shouldUseTools) {
         // For streaming with tools, we'll use direct response for simplicity
         // Tools are better suited for non-streaming responses
-        const result = await this.useTools(userInput, agentData, memoryMessages, llmConfig)
+        const result = await this.useTools(userInput, agentData, memoryMessages, config, { systemPrompt, conversationHistory })
         fullResponse = result.response
+        execution = result.execution
         toolsUsed = result.toolsUsed || []
         reasoning = result.reasoning || ''
 
@@ -227,18 +239,18 @@ export class AgentChain {
         }
       } else {
         // Generate streaming response
-        fullResponse = await this.streamDirectResponse(
+        const result = await this.streamDirectResponse(
           systemPrompt,
           conversationHistory,
           userInput,
           onToken,
-          llmConfig
+          config
         )
+        fullResponse = result.response
+        execution = result.execution
       }
 
-      const personalityAnalyses = this.config.enablePersonality
-        ? await this.collectPersonalityAnalyses(userInput, fullResponse, agentData)
-        : []
+      const personalityAnalyses = await this.analyzeAcceptedResponse(userInput, fullResponse)
 
       return {
         response: fullResponse,
@@ -246,18 +258,24 @@ export class AgentChain {
         toolsUsed,
         memoryUsed: memoryMessages.length,
         personalityAnalyses,
+        execution,
       }
 
     } catch (error) {
       console.error('Error in streaming agent chain:', error)
 
       // Fallback response
-      const fallback = this.getFallbackResponse()
+      const fallback = this.getFallbackResponse(error)
       return {
         ...fallback,
         reasoning: 'Error in LangChain processing, using fallback response'
       }
     }
+  }
+
+  private async resolveConfig(config?: LLMConfig): Promise<LLMConfig> {
+    if (config?.runtime) return config
+    return { ...config, runtime: await resolveLLMRuntime(config) }
   }
 
   private async createSystemPrompt(
@@ -393,11 +411,11 @@ export class AgentChain {
 
   private async useTools(
     input: string,
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    agent: any,
+    agent: AgentRecord,
     memoryMessages: BaseMessage[],
-    llmConfig?: LLMConfig
-  ): Promise<{ response: string; toolsUsed: string[]; reasoning: string }> {
+    llmConfig: LLMConfig,
+    source: { systemPrompt: string; conversationHistory: Array<{ role: 'user' | 'assistant', content: string }> },
+  ): Promise<AgentResponse> {
     const toolsUsed: string[] = []
     let reasoning = 'Using LangChain tools for enhanced response...'
 
@@ -408,10 +426,18 @@ export class AgentChain {
       const summaryInput = summaryTarget || input
 
       let summary: string | null = null
-      if (wantsSummary || input.length > 150) {
+      let summaryExecution: LLMCallReceipt | undefined
+      let summaryFinality: LLMFinality | undefined
+      if (wantsSummary || (!llmConfig.finalAnswer && input.length > 150)) {
         summary = await this.toolExecutor.summarize(summaryInput, {
           force: wantsSummary,
-          llmConfig,
+          llmConfig: {
+            ...llmConfig,
+            onInvocation: (receipt, finality) => {
+              summaryExecution = receipt
+              summaryFinality = finality
+            },
+          },
         })
         if (summary) {
           toolsUsed.push('summarizer')
@@ -420,57 +446,70 @@ export class AgentChain {
       }
 
       // Extract keywords for memory indexing
-      const keywords = await this.toolExecutor.extractKeywords(summaryInput, llmConfig)
+      let keywordExecution: LLMCallReceipt | undefined
+      let keywordFinality: LLMFinality | undefined
+      const keywords = wantsKeywords || !llmConfig.finalAnswer
+        ? await this.toolExecutor.extractKeywords(summaryInput, {
+            ...llmConfig,
+            onInvocation: (receipt, finality) => {
+              keywordExecution = receipt
+              keywordFinality = finality
+            },
+          })
+        : []
       if (keywords && keywords.length > 0) {
         toolsUsed.push('keyword_extractor')
         reasoning += '\n- Used keyword extractor for memory indexing'
       }
 
-      if (wantsSummary && summary) {
-        const response = wantsKeywords && keywords.length > 0
-          ? `${summary}\n\nKeywords: ${keywords.join(', ')}`
-          : summary
-        return { response, toolsUsed, reasoning }
+      if (wantsSummary && summary && (!llmConfig.finalAnswer || !wantsKeywords || keywords.length > 0)) {
+        if (wantsKeywords && keywords.length > 0) {
+          const summaryModel = summaryExecution?.executed
+          const keywordModel = keywordExecution?.executed
+          const execution = summaryModel?.provider === keywordModel?.provider && summaryModel?.model === keywordModel?.model
+            ? summaryExecution
+            : undefined
+          if (!llmConfig.finalAnswer || execution) {
+            return { response: `${summary}\n\nKeywords: ${keywords.join(', ')}`, toolsUsed, reasoning, execution, finality: summaryFinality }
+          }
+        } else {
+          return { response: summary, toolsUsed, reasoning, execution: summaryExecution, finality: summaryFinality }
+        }
       }
 
-      if (wantsKeywords && keywords.length > 0) {
-        return { response: keywords.join(', '), toolsUsed, reasoning }
+      if (wantsKeywords && keywords.length > 0 && (!llmConfig.finalAnswer || !wantsSummary)) {
+        return { response: keywords.join(', '), toolsUsed, reasoning, execution: keywordExecution, finality: keywordFinality }
       }
 
-      // Adjust persona if needed
-      const adjustedInput = await this.toolExecutor.adjustPersona(input, agent, llmConfig)
-      if (adjustedInput !== input) {
-        toolsUsed.push('persona_adjuster')
-        reasoning += '\n- Used persona adjuster for tone matching'
+      if (!llmConfig.finalAnswer) {
+        const adjustedInput = await this.toolExecutor.adjustPersona(input, agent, llmConfig)
+        if (adjustedInput !== input) {
+          toolsUsed.push('persona_adjuster')
+          reasoning += '\n- Used persona adjuster for tone matching'
+        }
+
+        const result = await this.generateDirectResponse(
+          await this.createSystemPrompt(agent, memoryMessages, adjustedInput),
+          [],
+          adjustedInput,
+          llmConfig
+        )
+        return { ...result, toolsUsed, reasoning }
       }
 
-      // Generate response using the processed input
-      const finalInput = adjustedInput !== input ? adjustedInput : input
-      const response = await this.generateDirectResponse(
-        await this.createSystemPrompt(agent, memoryMessages, finalInput),
-        [],
-        finalInput,
-        llmConfig
-      )
-
-      return { response, toolsUsed, reasoning }
-
+      reasoning = 'A tool did not return an answer. Using direct generation.'
     } catch (error) {
-      console.error('Error using tools:', error)
-      // Fallback to direct response
-      const response = await this.generateDirectResponse(
-        await this.createSystemPrompt(agent, memoryMessages, input),
-        [],
-        input,
-        llmConfig
-      )
-
-      return {
-        response,
-        toolsUsed: ['error_fallback'],
-        reasoning: 'Tool execution failed, using direct response'
-      }
+      if (!llmConfig.finalAnswer) console.error('Error using tools:', error)
+      reasoning = 'Tool execution failed, using direct response'
     }
+
+    const result = await this.generateDirectResponse(
+      llmConfig.finalAnswer ? source.systemPrompt : await this.createSystemPrompt(agent, memoryMessages, input),
+      llmConfig.finalAnswer ? source.conversationHistory : [],
+      input,
+      llmConfig,
+    )
+    return { ...result, toolsUsed: ['error_fallback'], reasoning }
   }
 
   private async generateDirectResponse(
@@ -478,18 +517,26 @@ export class AgentChain {
     conversationHistory: Array<{ role: 'user' | 'assistant', content: string }>,
     userInput: string,
     llmConfig?: LLMConfig
-  ): Promise<string> {
+  ): Promise<AgentResponse> {
     const messages = this.baseChain.formatMessages(
       systemPrompt,
       conversationHistory,
       userInput
     )
 
-    return await this.baseChain.generateResponse(messages, {
-      ...(llmConfig || {}),
+    let execution: LLMCallReceipt | undefined
+    let finality: LLMFinality | undefined
+    const response = await this.baseChain.generateResponse(messages, {
+      ...llmConfig,
       temperature: llmConfig?.temperature ?? this.config.temperature,
-      maxTokens: llmConfig?.maxTokens ?? this.config.maxTokens
+      maxTokens: llmConfig?.maxTokens ?? this.config.maxTokens,
+      onInvocation: (receipt, outcome) => {
+        execution = receipt
+        finality = outcome
+        llmConfig?.onInvocation?.(receipt, outcome)
+      },
     })
+    return { response, execution, finality }
   }
 
   private async streamDirectResponse(
@@ -498,26 +545,28 @@ export class AgentChain {
     userInput: string,
     onToken?: (token: string) => void,
     llmConfig?: LLMConfig
-  ): Promise<string> {
+  ): Promise<{ response: string; execution?: LLMCallReceipt }> {
     const messages = this.baseChain.formatMessages(
       systemPrompt,
       conversationHistory,
       userInput
     )
 
-    return await this.baseChain.streamResponse(messages, {
-      ...(llmConfig || {}),
+    let execution: LLMCallReceipt | undefined
+    const response = await this.baseChain.streamResponse(messages, {
+      ...llmConfig,
       temperature: llmConfig?.temperature ?? this.config.temperature,
-      maxTokens: llmConfig?.maxTokens ?? this.config.maxTokens
+      maxTokens: llmConfig?.maxTokens ?? this.config.maxTokens,
+      onInvocation: receipt => { execution = receipt },
     }, onToken)
+    return { response, execution }
   }
 
-  private async collectPersonalityAnalyses(
+  async analyzeAcceptedResponse(
     input: string,
     output: string,
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    _agent: any
   ): Promise<TraitAnalysis[]> {
+    if (!this.config.enablePersonality) return []
     try {
       return await PersonalityService.analyzeInteraction(
         this.config.agentId,
@@ -581,22 +630,16 @@ export class AgentChain {
     }
   }
 
-  private getFallbackResponse(): AgentResponse {
+  private getFallbackResponse(error: unknown): AgentResponse {
     // Enhanced fallback response with better error handling
-    const fallbackResponses = [
-      `I'm having trouble processing your request right now. Could you try asking me again in a different way?`,
-      `I apologize, but I'm experiencing some technical difficulties. Please try rephrasing your question.`,
-      `Something seems to be preventing me from responding properly. Could you ask me something else or try again?`,
-      `I'm temporarily unable to process complex requests. Please try a simpler question or contact support if this persists.`
-    ]
-
-    const randomResponse = fallbackResponses[Math.floor(Math.random() * fallbackResponses.length)]
+    const randomResponse = LEGACY_AGENT_FALLBACK_REPLIES[Math.floor(Math.random() * LEGACY_AGENT_FALLBACK_REPLIES.length)]
 
     return {
       response: randomResponse,
       reasoning: 'LangChain processing failed, using fallback response',
       toolsUsed: ['fallback'],
-      memoryUsed: 0
+      memoryUsed: 0,
+      failure: error instanceof LLMRuntimeError ? error : undefined,
     }
   }
 

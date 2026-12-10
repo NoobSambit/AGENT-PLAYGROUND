@@ -14,12 +14,6 @@ export const LLM_PROVIDER_LABELS: Record<LLMProvider, string> = {
   ollama: 'Ollama',
 }
 
-export const CLIENT_DEFAULT_MODELS: Record<LLMProvider, string> = {
-  gemini: 'gemini-2.0-flash',
-  groq: 'llama-3.3-70b-versatile',
-  ollama: 'llama3.2',
-}
-
 export function normalizeLLMProvider(value: string | null | undefined): LLMProvider | null {
   if (value === 'gemini' || value === 'groq' || value === 'ollama') {
     return value
@@ -28,20 +22,22 @@ export function normalizeLLMProvider(value: string | null | undefined): LLMProvi
   return null
 }
 
-export function getDefaultClientLLMProvider(): LLMProvider {
-  return normalizeLLMProvider(process.env.NEXT_PUBLIC_LLM_PROVIDER) || 'gemini'
-}
-
-export function getClientModelForProvider(provider: LLMProvider): string {
-  const envProvider = normalizeLLMProvider(process.env.NEXT_PUBLIC_LLM_PROVIDER)
-  if (envProvider === provider && process.env.NEXT_PUBLIC_LLM_MODEL) {
-    return process.env.NEXT_PUBLIC_LLM_MODEL
+export function readLLMPreferenceCookie(): { provider: LLMProvider | null; model: string | null } {
+  if (typeof document === 'undefined') {
+    return { provider: null, model: null }
   }
 
-  return CLIENT_DEFAULT_MODELS[provider]
+  const cookies = document.cookie.split(';').map((cookie) => cookie.trim())
+  const provider = normalizeLLMProvider(cookies.find((cookie) => cookie.startsWith(`${LLM_PROVIDER_COOKIE_NAME}=`))?.slice(LLM_PROVIDER_COOKIE_NAME.length + 1))
+  const model = cookies.find((cookie) => cookie.startsWith(`${LLM_MODEL_COOKIE_NAME}=`))?.slice(LLM_MODEL_COOKIE_NAME.length + 1)
+  try {
+    return { provider, model: provider && model ? decodeURIComponent(model) : null }
+  } catch {
+    return { provider, model: null }
+  }
 }
 
-export function writeLLMPreferenceCookie(provider: LLMProvider, model?: string): void {
+export function writeLLMPreferenceCookie(provider: LLMProvider, model?: string | null): void {
   if (typeof document === 'undefined') {
     return
   }
@@ -57,8 +53,12 @@ export function writeLLMPreferenceCookie(provider: LLMProvider, model?: string):
   document.cookie = `${LLM_MODEL_COOKIE_NAME}=; path=/; max-age=0; SameSite=Lax`
 }
 
-export function buildLLMPreferenceHeaders(provider: LLMProvider, model?: string): HeadersInit {
+export function buildLLMPreferenceHeaders(provider: LLMProvider | null, model?: string | null): Headers {
   const headers = new Headers()
+  if (!provider) {
+    return headers
+  }
+
   headers.set(LLM_PROVIDER_HEADER_NAME, provider)
 
   if (model) {

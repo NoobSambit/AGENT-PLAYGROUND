@@ -13,54 +13,27 @@ The Chat tab is the main interaction loop for an agent. A user sends a prompt, g
 
 ## 3. End-to-end user workflow
 
-1. Open the Chat tab for an agent.
-2. The page loads existing messages through `useMessageStore.fetchMessagesByAgentId`, which calls `GET /api/messages?agentId=<id>`.
-3. The user types a prompt and submits.
-4. The UI calls `POST /api/agents/[id]/chat` with the trimmed prompt and conversation history.
-5. The response returns `userMessage`, `agentMessage`, the updated `agent`, change hints, and model metadata.
-6. The page appends the new turn, updates the current agent state, and deeper tabs can refresh if one of their domains is listed in `changedDomains` or `staleDomains`.
+1. Open the Chat tab and select a provider and model. The selection is shared with Arena and persists across reloads.
+2. Send a prompt. The browser sends its turn key with the selected model. The server supplies context from eligible saved conversation history.
+3. A completed answer appears with its confirmed execution receipt. A failed prompt stays in the transcript with a Retry action. Retry uses the original key and text with the currently selected model.
+4. After reload, the transcript restores pending or failed prompts and accepted responses. Legacy assistant output with known final-answer failures appears as a safe placeholder.
 
 ## 4. Backend workflow/pipeline
 
-1. `POST /api/agents/[id]/chat` validates `prompt` and resolves provider info with `getProviderInfoForRequest`.
-2. `chatTurnService.runTurn` loads the agent with `AgentService.getAgentById`.
-3. The service writes the user message through `MessageService.createMessage`.
-4. `emotionalService.appraiseConversationTurn` produces a provisional emotional state.
-5. `AgentChain.getInstance(agentId).generateResponse` generates the reply. On failure the service uses a fixed fallback reply.
-6. `applyChatTurnQualityGate` optionally repairs the model output and records blocker metadata.
-7. `emotionalService.finalizeConversationTurn` persists the final emotional transition.
-8. The service writes the agent message through `MessageService.createMessage` with rich metadata including provider, model, reasoning, tool use, emotional summary, quality gate data, and active dream impression if present.
-9. `MemoryService.createMemory` stores a `conversation_episode` memory.
-10. `persistSemanticMemories` and `persistStructuredFacts` add semantic and fact-style memory rows derived from the turn.
-11. `MemoryGraphService.processNewMemory` updates the memory graph from newly created memories.
-12. `LearningService` and `PersonalityEventService` side effects update learning observations and personality drift when applicable.
-13. `AgentService.updateAgent` persists updated counters, emotional fields, and interaction totals.
+1. Reserve a user message with a stable agent-scoped turn key. A repeated request for a completed turn replays the stored messages. A concurrent attempt on an active lease returns 409.
+2. Resolve the model and compute a provisional appraisal from the user's prompt. Model selection and generation failures leave the prompt retryable.
+3. Chat requests final content from the provider. Local Ollama uses `think: false`. The gate checks terminal completion and response quality, with one bounded repair using the same context.
+4. From the accepted answer, compute response emotion, personality updates, and learning. The persisted prompt appraisal references the user message. The response appraisal references the accepted assistant message.
+5. In PostgreSQL, commit the assistant message, emotion and traits, counters, episodes, summaries, graph, eligible Library usage, and learning effects together. A failed commit rolls back the contribution and leaves the original prompt for retry.
+6. Chat and Creative select prompt context from eligible messages and memories. The raw database records remain available for historical audit.
 
 ## 5. API contract details
 
-- `POST /api/agents/[id]/chat`
-- Request body:
-  - `prompt: string` required.
-  - `conversationHistory?: Array<{ role: 'user' | 'assistant'; content: string }>`.
-- Success response:
-  - `200` with:
-    - `success: true`
-    - `userMessage: MessageRecord`
-    - `agentMessage: MessageRecord`
-    - `agent: AgentRecord | null`
-    - `changedDomains: string[]`
-    - `staleDomains: string[]`
-    - `emotionSummary: { summary; status; dominantEmotion; eventCount }`
-    - `reasoning`, `toolsUsed`, `memoryUsed`, `model`, `provider`
-- Error response:
-  - `400` when `prompt` is blank.
-  - `500` when the route fails.
-- Related read route:
-  - `GET /api/messages?agentId=<id>` returns `{ success: true, data: MessageRecord[] }`.
-- Edge cases:
-  - Generation failure still yields a stored fallback reply.
-  - Quality gate failure is logged and ignored rather than blocking the turn.
-  - Dream residue may appear in message metadata if the agent has `activeDreamImpression`.
+- `POST /api/agents/[id]/chat` takes a nonempty `prompt` of up to 4,000 characters and an optional `turnId` or `Idempotency-Key` header.
+- A successful `200` returns `success: true`, the `turnId`, user and assistant messages, changed and stale domains, and the execution receipt.
+- A failed turn returns `success: false`, its `turnId`, failure stage, machine-readable code, safe error text, retryability, and the saved user message when available.
+- `409` identifies an absent tag, in-progress turn, or conflicting reuse of a turn key. `502` identifies an invocation or a final-answer failure. `503` identifies unavailable model inventory or a retryable commit failure.
+- `GET /api/messages?agentId=<id>` returns the stored turn state in `metadata.chatTurn`. An accepted assistant message also has `metadata.execution` and `metadata.responseQuality`.
 
 ## 6. Data model mapping
 
@@ -86,38 +59,38 @@ The Chat tab is the main interaction loop for an agent. A user sends a prompt, g
 
 ```mermaid
 stateDiagram-v2
-  [*] --> Prompted
-  Prompted --> UserMessageSaved: createMessage(user)
-  UserMessageSaved --> Generating: AgentChain.generateResponse
-  Generating --> Repaired: quality gate repair
-  Generating --> RawReply: no repair needed
-  Repaired --> EmotionFinalized
-  RawReply --> EmotionFinalized
-  EmotionFinalized --> AgentMessageSaved
-  AgentMessageSaved --> MemoryWrites
-  MemoryWrites --> GraphUpdated
-  GraphUpdated --> AgentUpdated
-  AgentUpdated --> [*]
+  [*] --> PromptSaved
+  PromptSaved --> Generating: Resolve model
+  PromptSaved --> Failed: Selection failure
+  Generating --> Validating: Final candidate
+  Generating --> Failed: Provider failure
+  Validating --> Repairing: One repair
+  Validating --> Accepted: Complete and valid
+  Repairing --> Accepted: Complete and valid
+  Repairing --> Failed: Final candidate rejected
+  Accepted --> Completed: Commit response and effects
+  Accepted --> Failed: Roll back transaction
+  Failed --> Generating: Retry saved prompt
+  Completed --> Completed: Replay stored result
 ```
 
 ## 8. Quality gates/validation rules
 
-- `prompt` must be non-empty after trim.
-- `applyChatTurnQualityGate` can rewrite the raw model output and records `repairCount`, `blockerReasons`, `warnings`, and validator output in message metadata.
-- Emotional updates are normalized through `emotionalService`.
-- Learning and personality updates are bounded side effects, not client-controlled writes.
+- A candidate needs a completed provider finish, usable final text, and passing response validation.
+- When repair is needed, the agent receives the original prompt and eligible context. The attempted draft stays outside the repair prompt and saved records.
+- The compatibility SSE response releases text after it passes the final-answer gate.
 
 ## 9. Failure modes and how they surface in UI/API
 
-- Blank prompt: `400` with `prompt is required`.
-- LLM/provider failure: user still sees a fallback assistant reply; the route stays successful unless later persistence fails.
-- Persistence failure after generation: route returns `500` and the user sees no new saved turn.
-- Stale transcript: if the UI ignores `changedDomains` or does not reload messages after a failure, the visible transcript can diverge from persisted state.
+- An invalid prompt or key returns `400`.
+- A failed model or quality attempt shows a safe reason beside the saved prompt. The user can retry from that row after reload.
+- An in-progress prompt has a Check or retry control. A concurrent request can return the pending status, and a completed request returns the same accepted message IDs.
+- An interrupted attempt can renew its claim after the five-minute lease. The attempt ID prevents a previous worker from committing after a replacement claim.
 
 ## 10. Debugging runbook
 
 1. Reproduce with a minimal prompt and inspect the `POST /api/agents/[id]/chat` response.
-2. Confirm both `userMessage` and `agentMessage` were written in `messages`.
+2. Confirm a successful turn has a user and assistant message. A failed turn keeps its user message and retry state.
 3. Inspect `agentMessage.metadata.responseQuality` for repair details.
 4. Check `agents.emotionalState` and `agents.emotionalHistory` for the expected emotional update.
 5. Verify at least one `conversation_episode` row exists in `memories`.

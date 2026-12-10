@@ -5,7 +5,8 @@
  */
 
 import { NextRequest, NextResponse } from 'next/server'
-import { getProviderInfoForRequest } from '@/lib/llm/requestPreference'
+import { getProviderInfoForRequest, llmRuntimeErrorResponse } from '@/lib/llm/requestPreference'
+import { getLLMExecution } from '@/lib/llm/runtime'
 import { profileAnalysisService } from '@/lib/services/profileAnalysisService'
 
 export async function GET(
@@ -32,17 +33,20 @@ export async function POST(
   try {
     const { id: agentId } = await params
     await request.json()
-    const providerInfo = getProviderInfoForRequest(request)
+    const providerInfo = await getProviderInfoForRequest(request)
     const detail = await profileAnalysisService.regenerateLatestProfile(agentId, providerInfo)
     const payload = await profileAnalysisService.getBootstrap(agentId)
 
     return NextResponse.json({
       success: true,
+      execution: getLLMExecution(providerInfo),
       profile: detail.run.latestProfile || payload.profile,
       run: detail.run,
       bootstrap: payload,
     })
   } catch (error) {
+    const runtimeError = llmRuntimeErrorResponse(error)
+    if (runtimeError) return runtimeError
     console.error('Profile generation error:', error)
     return NextResponse.json(
       { error: 'Failed to generate psychological profile' },

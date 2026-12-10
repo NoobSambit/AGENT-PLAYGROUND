@@ -1,3 +1,4 @@
+import type { LLMExecutionReceipt } from '@/lib/llm/runtime'
 import type {
   OutputArtifactRole,
   OutputQualityEvaluationReport,
@@ -483,6 +484,27 @@ export interface ChatTurnOutcome {
   changedDomains: string[]
   staleDomains: string[]
   completedAt: string
+  emotionSummary?: {
+    summary: string
+    status: 'dormant' | 'active'
+    dominantEmotion: string | null
+    eventCount: number
+  }
+}
+
+export type ChatTurnStage = 'preflight' | 'generation' | 'validation' | 'repair' | 'commit'
+
+export interface ChatPromptState {
+  id: string
+  status: 'pending' | 'failed' | 'completed'
+  stage?: ChatTurnStage
+  code?: string
+  error?: string
+  retryable?: boolean
+  repairCount?: number
+  execution?: LLMExecutionReceipt
+  attemptId?: string
+  leaseExpiresAt?: string
 }
 
 export interface MessageMetadata {
@@ -507,6 +529,8 @@ export interface MessageMetadata {
   libraryUsageRecordedAt?: string
   libraryContextItems?: LibraryInfluenceTraceItem[]
   chatTurnOutcome?: ChatTurnOutcome
+  chatTurn?: ChatPromptState
+  execution?: LLMExecutionReceipt
   [key: string]: unknown
 }
 
@@ -972,6 +996,7 @@ export interface ScenarioRunRecord {
     model?: string
     maxTurns?: number
     generatedAt?: string
+    execution?: LLMExecutionReceipt
   }
   createdAt: string
   updatedAt: string

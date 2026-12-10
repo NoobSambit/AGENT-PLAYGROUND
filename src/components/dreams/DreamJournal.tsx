@@ -220,6 +220,7 @@ function DreamSkeleton({ stageLabel, stillWorking }: { stageLabel: string; still
 
 export function DreamJournal({ agentId, agentName }: DreamJournalProps) {
   const selectedProvider = useLLMPreferenceStore((state) => state.provider)
+  const selectedModel = useLLMPreferenceStore((state) => state.model)
   const [mode, setMode] = useState<'compose' | 'archive'>('compose')
   const [bootstrap, setBootstrap] = useState<DreamBootstrapPayload | null>(null)
   const [detail, setDetail] = useState<DreamSessionDetail | null>(null)
@@ -314,7 +315,7 @@ export function DreamJournal({ agentId, agentName }: DreamJournalProps) {
       setActiveSessionId(sessionId)
       const payload = await parseResponse<DreamSessionDetail>(await fetch(`/api/agents/${agentId}/dream/sessions/${sessionId}/generate`, {
         method: 'POST',
-        headers: buildLLMPreferenceHeaders(selectedProvider),
+        headers: buildLLMPreferenceHeaders(selectedProvider, selectedModel),
       }))
 
       setDetail(payload)
@@ -325,7 +326,7 @@ export function DreamJournal({ agentId, agentName }: DreamJournalProps) {
       setGenerating(false)
       setError(nextError instanceof Error ? nextError.message : 'Failed to generate dream')
     }
-  }, [activeSessionId, agentId, focus, loadBootstrap, selectedProvider, type, userNote])
+  }, [activeSessionId, agentId, focus, loadBootstrap, selectedModel, selectedProvider, type, userNote])
 
   const handleSave = useCallback(async () => {
     if (!activeSessionId) return

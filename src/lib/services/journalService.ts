@@ -2,6 +2,7 @@ import { buildMessageRenderData } from '@/lib/chat/rendering'
 import { generateId } from '@/lib/db/utils'
 import { getPersistenceMode, readsFromPostgres, writesToFirestore, writesToPostgres } from '@/lib/db/persistence'
 import { generateText } from '@/lib/llm/provider'
+import { resolveProviderInfoModel } from '@/lib/llm/runtime'
 import type { LLMProviderInfo } from '@/lib/llmConfig'
 import {
   getJournalSessionDetailFromFirestore,
@@ -495,6 +496,9 @@ class JournalService {
       throw new Error('LLM provider not configured')
     }
 
+    const runtime = await resolveProviderInfoModel(providerInfo)
+    providerInfo = runtime
+
     const agent = await AgentService.getAgentById(agentId)
     if (!agent) {
       throw new Error('Agent not found')
@@ -622,6 +626,7 @@ class JournalService {
         ? `Generated normalized draft "${finalEntry.title}".`
         : 'Generated a draft, but normalization or validation blocked it from review.',
       payload: {
+        execution: draftResponse.execution,
         entryId: finalEntry.id,
         wordCount: countWords(finalEntry.content),
         normalization: finalEntry.normalization,
@@ -630,6 +635,7 @@ class JournalService {
       createdAt: new Date().toISOString(),
     })
 
+    const draftEvaluationStart = runtime.calls.length
     let evaluation = draftResult.validation.pass
       ? await this.evaluateEntry(agent, session, finalEntry, providerInfo)
       : this.createBlockedEvaluation(finalEntry.validation)
@@ -652,6 +658,7 @@ class JournalService {
       status: 'completed',
       summary: evaluation.evaluatorSummary,
       payload: {
+        execution: runtime.calls[draftEvaluationStart] ?? null,
         evaluation,
         entryId: finalEntry.id,
       },
@@ -707,6 +714,8 @@ class JournalService {
           ? 'Repair pass improved the draft enough for review.'
           : 'Repair pass still failed normalization, validation, or the journal quality gate.',
         payload: {
+          execution: repairResponse.execution,
+          evaluationExecution: runtime.calls.at(-1) === repairResponse.execution ? null : runtime.calls.at(-1),
           evaluation,
           entryId: finalEntry.id,
           normalization: finalEntry.normalization,
@@ -807,6 +816,7 @@ class JournalService {
         ? 'Journal draft is ready for review and explicit save.'
         : 'Journal draft failed normalization, validation, or quality gating and requires regeneration.',
       payload: {
+        executionCalls: [...runtime.calls],
         entryId: selectedEntry.id,
         evaluation: selectedEvaluation,
         validation: selectedEntry.validation,

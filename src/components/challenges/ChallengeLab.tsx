@@ -23,7 +23,7 @@ import { Button } from '@/components/ui/button'
 import { LibraryInfluenceTrace } from '@/components/library/LibraryInfluenceTrace'
 import { Textarea } from '@/components/ui/input'
 import { cn } from '@/lib/utils'
-import { buildLLMPreferenceHeaders, getClientModelForProvider, LLM_PROVIDER_LABELS } from '@/lib/llm/clientPreference'
+import { buildLLMPreferenceHeaders, LLM_PROVIDER_LABELS } from '@/lib/llm/clientPreference'
 import { useLLMPreferenceStore } from '@/stores/llmPreferenceStore'
 import type {
   AgentRecord,
@@ -44,7 +44,6 @@ interface ChallengeLabProps {
   agentId: string
   agentName: string
   agents: AgentRecord[]
-  activeModel?: string
   onOpenLibraryReview?: () => void
 }
 
@@ -150,9 +149,10 @@ function ReaderModal({
   )
 }
 
-export function ChallengeLab({ agentId, agentName, agents, activeModel, onOpenLibraryReview }: ChallengeLabProps) {
+export function ChallengeLab({ agentId, agentName, agents, onOpenLibraryReview }: ChallengeLabProps) {
   const selectedProvider = useLLMPreferenceStore((state) => state.provider)
-  const providerModel = activeModel || getClientModelForProvider(selectedProvider)
+  const selectedModel = useLLMPreferenceStore((state) => state.model)
+  const providerLabel = selectedProvider ? LLM_PROVIDER_LABELS[selectedProvider] : 'None selected'
 
   const [bootstrap, setBootstrap] = useState<ChallengeLabBootstrap | null>(null)
   const [loading, setLoading] = useState(true)
@@ -292,10 +292,9 @@ export function ChallengeLab({ agentId, agentName, agents, activeModel, onOpenLi
       setExecutingRunId(detail.run.id)
       startedAtRef.current = Date.now()
 
-      const headers = new Headers(buildLLMPreferenceHeaders(selectedProvider, providerModel))
       const executeResponse = await fetch(`/api/agents/${encodeURIComponent(agentId)}/challenges/runs/${encodeURIComponent(detail.run.id)}/execute`, {
         method: 'POST',
-        headers,
+        headers: buildLLMPreferenceHeaders(selectedProvider, selectedModel),
       })
       if (!executeResponse.ok) {
         await pollDetail(detail.run.id)
@@ -358,8 +357,8 @@ export function ChallengeLab({ agentId, agentName, agents, activeModel, onOpenLi
 
         <div className="flex flex-wrap items-center gap-2">
           <div className="hidden grid-cols-5 gap-2 text-xs lg:grid">
-            <Metric label="Provider" value={LLM_PROVIDER_LABELS[selectedProvider]} />
-            <Metric label="Model" value={providerModel} />
+            <Metric label="Provider" value={providerLabel} />
+            <Metric label="Model" value={selectedModel ?? 'None selected'} />
             <Metric label="Recent" value={bootstrap?.aggregateStats.recentScore ? `${bootstrap.aggregateStats.recentScore}` : 'None'} />
             <Metric label="Done" value={`${bootstrap?.aggregateStats.completedCount || 0}`} />
             <Metric label="Pairs" value={`${bootstrap?.aggregateStats.relationshipTrialCount || 0}`} />
@@ -376,8 +375,8 @@ export function ChallengeLab({ agentId, agentName, agents, activeModel, onOpenLi
       </div>
 
       <div className="grid grid-cols-2 gap-2 text-xs sm:grid-cols-5 lg:hidden">
-        <Metric label="Provider" value={LLM_PROVIDER_LABELS[selectedProvider]} />
-        <Metric label="Model" value={providerModel} />
+        <Metric label="Provider" value={providerLabel} />
+        <Metric label="Model" value={selectedModel ?? 'None selected'} />
         <Metric label="Recent" value={bootstrap?.aggregateStats.recentScore ? `${bootstrap.aggregateStats.recentScore}` : 'None'} />
         <Metric label="Done" value={`${bootstrap?.aggregateStats.completedCount || 0}`} />
         <Metric label="Pairs" value={`${bootstrap?.aggregateStats.relationshipTrialCount || 0}`} />

@@ -24,6 +24,9 @@ const DIRECTNESS_PATTERNS = [
   /\bstraight\b/i,
 ]
 
+const DRAFT_REASONING_HEADING = /^(?:#{1,6}\s+)?(?:\*\*|__)?thinking process\b/i
+const BLUNT_FEEDBACK_REQUEST = /\bblunt\s+feedback\b/i
+
 export function parseArgs(argv) {
   const args = {}
 
@@ -309,6 +312,26 @@ export function summarizeChatDirectness(messages) {
     violationRate: evaluatedPairs > 0 ? genericOpenerViolations / evaluatedPairs : null,
     samples,
   }
+}
+
+export function analyzeChatReplay(messages) {
+  return messages.flatMap((reply, index) => {
+    if (reply?.type !== 'agent') return []
+
+    const prompt = messages[index - 1]
+    const promptText = prompt?.type === 'user' && prompt.agentId === reply.agentId
+      ? normalizeText(prompt.content)
+      : ''
+    const replyText = normalizeText(reply.content)
+    const validationPass = reply.metadata?.responseQuality?.validation?.pass
+
+    return [{
+      id: reply.id,
+      draftLeak: replyText ? DRAFT_REASONING_HEADING.test(replyText) : null,
+      validationPass: typeof validationPass === 'boolean' ? validationPass : null,
+      bluntFeedback: promptText ? BLUNT_FEEDBACK_REQUEST.test(promptText) : null,
+    }]
+  })
 }
 
 export function summarizeSemanticMemories(memories) {

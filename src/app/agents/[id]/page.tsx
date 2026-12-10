@@ -1,13 +1,13 @@
 'use client'
 
 import { cn } from '@/lib/utils'
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { useParams, useRouter, useSearchParams } from 'next/navigation'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Button } from '@/components/ui/button'
 import { useAgentStore } from '@/stores/agentStore'
 import { useMessageStore } from '@/stores/messageStore'
-import { MemoryRecord, AgentRecord, ScenarioAnalyticsSummary, ScenarioBranchPoint, ScenarioIntervention, ScenarioRunRecord, LibraryStats, TimelineWorkspacePayload } from '@/types/database'
+import { MemoryRecord, AgentRecord, MessageRecord, ScenarioAnalyticsSummary, ScenarioBranchPoint, ScenarioIntervention, ScenarioRunRecord, LibraryStats, TimelineWorkspacePayload } from '@/types/database'
 import { MessageCircle, Brain, TrendingUp, Heart, Clock, Palette, Moon, BookOpen, Swords, Network, Library, GraduationCap, Users, Languages, Sparkles, LayoutDashboard, LogOut } from 'lucide-react'
 import { PlaygroundLogo } from '@/components/PlaygroundLogo'
 import { motion } from 'framer-motion'
@@ -36,7 +36,7 @@ import { KnowledgeLibraryWorkspace } from '@/components/library/KnowledgeLibrary
 import { MentorshipHub } from '@/components/mentorship/MentorshipHub'
 import { CollectiveIntelligencePanel } from '@/components/collective/CollectiveIntelligencePanel'
 import { NeuralActivityView } from '@/components/neural/NeuralActivityView'
-import { buildLLMPreferenceHeaders, getClientModelForProvider } from '@/lib/llm/clientPreference'
+import { buildLLMPreferenceHeaders } from '@/lib/llm/clientPreference'
 import { useLLMPreferenceStore } from '@/stores/llmPreferenceStore'
 import { AgentOverviewCockpit } from '@/components/agents/AgentOverviewCockpit'
 
@@ -62,6 +62,30 @@ type TabType =
   | 'knowledge-library'
   | 'collective'
   | 'mentorship'
+
+interface ChatSubmission {
+  agentId: string
+  turnId: string
+  prompt: string
+}
+
+type ChatSubmissionResult = {
+  success: true
+  turnId: string
+  userMessage: MessageRecord
+  agentMessage: MessageRecord
+  agent: AgentRecord | null
+  changedDomains: string[]
+  staleDomains: string[]
+} | {
+  success: false
+  turnId: string
+  error: string
+  code: string
+  userMessage?: MessageRecord
+}
+
+const UNCONFIRMED_CHAT_RESULT = 'The chat result could not be confirmed. Retry the same turn.'
 
 function formatEmotionLabel(emotion: string | null | undefined): string {
   if (!emotion) {
@@ -107,10 +131,14 @@ export default function AgentDetail() {
   const { agents, currentAgent, setCurrentAgent, fetchAgentById, fetchAgents, updateAgent } = useAgentStore()
   const { messages, addMessage, fetchMessagesByAgentId, loading: messagesLoading } = useMessageStore()
   const selectedProvider = useLLMPreferenceStore((state) => state.provider)
+  const selectedModel = useLLMPreferenceStore((state) => state.model)
+  const loadInventory = useLLMPreferenceStore((state) => state.loadInventory)
 
   const [newMessage, setNewMessage] = useState('')
-  const [chatSending, setChatSending] = useState(false)
-  const [chatError, setChatError] = useState<string | null>(null)
+  const [sendingTurnId, setSendingTurnId] = useState<string | null>(null)
+  const [chatError, setChatError] = useState<{ message: string; code?: string } | null>(null)
+  const draftTurn = useRef<ChatSubmission | null>(null)
+  const submittingTurn = useRef(false)
   const [activeTab, setActiveTab] = useState<TabType>('overview')
   const [agentResolved, setAgentResolved] = useState(false)
   const [memories, setMemories] = useState<MemoryRecord[]>([])
@@ -125,6 +153,7 @@ export default function AgentDetail() {
   const [selectedBranchPoint, setSelectedBranchPoint] = useState<ScenarioBranchPoint | null>(null)
   const [selectedIntervention, setSelectedIntervention] = useState<ScenarioIntervention | null>(null)
   const [runningScenario, setRunningScenario] = useState(false)
+  const [scenarioError, setScenarioError] = useState<string | null>(null)
   const [memoryRefreshToken, setMemoryRefreshToken] = useState(0)
   const [profileRefreshToken, setProfileRefreshToken] = useState(0)
   const [overviewTimeline, setOverviewTimeline] = useState<TimelineWorkspacePayload | null>(null)
@@ -134,19 +163,10 @@ export default function AgentDetail() {
   const agentEmotionalProfile = currentAgent?.emotionalProfile || emotionalService.createEmotionalProfile(currentAgent?.coreTraits)
   const agentEmotionalState = currentAgent?.emotionalState || emotionalService.createDefaultEmotionalState()
   const agentEmotionalHistory = currentAgent?.emotionalHistory || []
-  const activeProviderModel = useMemo(() => {
-    const latestModelForProvider = [...messages]
-      .reverse()
-      .find((message) =>
-        message.type === 'agent' &&
-        message.metadata?.provider === selectedProvider &&
-        typeof message.metadata?.model === 'string'
-      )
 
-    return typeof latestModelForProvider?.metadata?.model === 'string'
-      ? latestModelForProvider.metadata.model
-      : getClientModelForProvider(selectedProvider)
-  }, [messages, selectedProvider])
+  useEffect(() => {
+    void loadInventory()
+  }, [loadInventory])
 
   useEffect(() => {
     const requestedTab = searchParams.get('tab')
@@ -180,10 +200,8 @@ export default function AgentDetail() {
 
   // Fetch messages for this agent
   useEffect(() => {
-    if (currentAgent) {
-      fetchMessagesByAgentId(currentAgent.id)
-    }
-  }, [currentAgent, fetchMessagesByAgentId])
+    void fetchMessagesByAgentId(agentId)
+  }, [agentId, fetchMessagesByAgentId])
 
   useEffect(() => {
     setScenarioBranchPoints([])
@@ -333,9 +351,10 @@ export default function AgentDetail() {
       return
     }
 
+    setScenarioError(null)
     setRunningScenario(true)
     try {
-      const headers = new Headers(buildLLMPreferenceHeaders(selectedProvider, activeProviderModel))
+      const headers = buildLLMPreferenceHeaders(selectedProvider, selectedModel)
       headers.set('Content-Type', 'application/json')
 
       const response = await fetch('/api/scenarios', {
@@ -351,7 +370,8 @@ export default function AgentDetail() {
       })
 
       if (!response.ok) {
-        throw new Error('Failed to run scenario')
+        const payload = await response.json().catch(() => null) as { error?: string } | null
+        throw new Error(payload?.error || 'Failed to run scenario')
       }
 
       const data = await response.json()
@@ -361,10 +381,11 @@ export default function AgentDetail() {
       await loadScenarioLab()
     } catch (error) {
       console.error('Failed to run scenario:', error)
+      setScenarioError(error instanceof Error ? error.message : 'Failed to run scenario')
     } finally {
       setRunningScenario(false)
     }
-  }, [activeProviderModel, currentAgent, loadScenarioLab, selectedBranchPoint, selectedIntervention, selectedProvider])
+  }, [currentAgent, loadScenarioLab, selectedBranchPoint, selectedIntervention, selectedModel, selectedProvider])
 
   useEffect(() => {
     if (activeTab === 'scenarios' && currentAgent && scenarioBranchPoints.length === 0) {
@@ -385,48 +406,43 @@ export default function AgentDetail() {
     }
   }
 
-  const handleSendMessage = async (e: React.FormEvent) => {
-    e.preventDefault()
-    const trimmedMessage = newMessage.trim()
-    if (!trimmedMessage || !currentAgent) return
+  const submitChatTurn = async ({ agentId, turnId, prompt }: ChatSubmission) => {
+    if (submittingTurn.current || messagesLoading) return
 
+    submittingTurn.current = true
+    setSendingTurnId(turnId)
     setChatError(null)
-    setChatSending(true)
     try {
-      const conversationHistory = messages
-        .filter(msg => msg.agentId === currentAgent.id)
-        .slice(-10)
-        .map(msg => ({
-          role: msg.type === 'user' ? 'user' as const : 'assistant' as const,
-          content: msg.content
-        }))
-
-      const response = await fetch(`/api/agents/${encodeURIComponent(currentAgent.id)}/chat`, {
+      const headers = buildLLMPreferenceHeaders(selectedProvider, selectedModel)
+      headers.set('Content-Type', 'application/json')
+      const response = await fetch(`/api/agents/${encodeURIComponent(agentId)}/chat`, {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-          prompt: trimmedMessage,
-          conversationHistory,
-        })
+        headers,
+        body: JSON.stringify({ prompt, turnId }),
       })
 
-      if (!response.ok) {
-        const payload = await response.json().catch(() => null) as { error?: string } | null
-        throw new Error(payload?.error || 'The chat turn could not be completed.')
+      const data = await response.json().catch(() => null) as ChatSubmissionResult | null
+      if (data?.success === false) {
+        if (data.userMessage) {
+          addMessage(data.userMessage)
+        }
+        const status = data.userMessage?.metadata?.chatTurn?.status
+        if (status !== 'failed' && status !== 'pending') {
+          setChatError({ message: data.error || UNCONFIRMED_CHAT_RESULT, code: data.code })
+        }
+        return
       }
 
-      const data = await response.json()
-      if (data.userMessage) {
-        addMessage(data.userMessage)
+      if (!response.ok || data?.success !== true || data.turnId !== turnId || data.userMessage?.type !== 'user' || data.agentMessage?.type !== 'agent') {
+        setChatError({ message: UNCONFIRMED_CHAT_RESULT })
+        return
       }
-      if (data.agentMessage) {
-        addMessage(data.agentMessage)
-      }
+
+      addMessage(data.userMessage)
+      addMessage(data.agentMessage)
       if (data.agent) {
         updateAgent(data.agent.id, data.agent)
-        if (currentAgent.id === data.agent.id) {
+        if (useAgentStore.getState().currentAgent?.id === data.agent.id) {
           setCurrentAgent(data.agent)
         }
       }
@@ -446,13 +462,37 @@ export default function AgentDetail() {
         await loadLearningData()
       }
 
-      setNewMessage('')
-    } catch (error) {
-      console.error('Failed to send message:', error)
-      setChatError(error instanceof Error ? error.message : 'The chat turn could not be completed.')
+      if (draftTurn.current?.turnId === turnId) {
+        draftTurn.current = null
+        setNewMessage((draft) => draft.trim() === prompt ? '' : draft)
+      }
+    } catch {
+      setChatError({ message: UNCONFIRMED_CHAT_RESULT })
     } finally {
-      setChatSending(false)
+      submittingTurn.current = false
+      setSendingTurnId(null)
     }
+  }
+
+  const handleSendMessage = (event: React.FormEvent<HTMLFormElement>) => {
+    event.preventDefault()
+    const prompt = newMessage.trim()
+    if (!prompt || currentAgent?.id !== agentId || submittingTurn.current || messagesLoading) return
+
+    const previous = draftTurn.current
+    const submission = previous?.agentId === agentId && previous.prompt === prompt
+      ? previous
+      : { agentId, prompt, turnId: crypto.randomUUID() }
+    draftTurn.current = submission
+    void submitChatTurn(submission)
+  }
+
+  const handleRetryChatTurn = (message: MessageRecord) => {
+    const turn = message.metadata?.chatTurn
+    if (message.agentId !== agentId || message.type !== 'user' || !turn) return
+    if (turn.status === 'completed' || (turn.status === 'failed' && !turn.retryable)) return
+
+    void submitChatTurn({ agentId, turnId: turn.id, prompt: message.content })
   }
 
   const handleMemoryMutation = async () => {
@@ -552,7 +592,7 @@ export default function AgentDetail() {
               {[
                 { icon: Brain, label: 'Context nodes', value: currentAgent.memoryCount || 0, tone: 'text-blue-200' },
                 { icon: Users, label: 'Social vectors', value: currentAgent.relationshipCount || 0, tone: 'text-cyan-200' },
-                { icon: Network, label: 'Model runtime', value: activeProviderModel, tone: 'text-orange-200' },
+                { icon: Network, label: 'Selected model', value: selectedModel ?? 'No model selected', tone: 'text-orange-200' },
                 { icon: Heart, label: 'Last emotion', value: agentEmotionalState.status === 'active' ? formatEmotionLabel(agentEmotionalState.dominantEmotion) : 'Dormant', tone: 'text-rose-200' },
               ].map(({ icon: Icon, label, value, tone }) => (
                 <div key={label} className="flex min-w-0 items-center gap-2.5 rounded-[5px] border border-[#314057]/75 bg-[#101a29]/88 px-3 py-2.5 shadow-[inset_0_1px_0_rgba(255,255,255,0.035)]">
@@ -643,12 +683,14 @@ export default function AgentDetail() {
                 agent={currentAgent as AgentRecord}
                 messages={messages}
                 draft={newMessage}
-                isSending={chatSending}
+                sendingTurnId={sendingTurnId}
                 isLoading={messagesLoading}
                 error={chatError}
                 onDraftChange={setNewMessage}
                 onSend={handleSendMessage}
+                onRetry={handleRetryChatTurn}
                 onClearDraft={() => {
+                  draftTurn.current = null
                   setNewMessage('')
                   setChatError(null)
                 }}
@@ -725,6 +767,7 @@ export default function AgentDetail() {
               /* Scenario Workspace V2 Tab */
               <Card className="backdrop-blur-sm border-0 bg-card/80 shadow-xl">
                 <CardContent className="min-w-0 p-6">
+                  {scenarioError && <p role="alert" className="mb-3 text-sm text-destructive">{scenarioError}</p>}
                   <ParallelRealityExplorer
                     agentName={currentAgent.name}
                     branchPoints={scenarioBranchPoints}
@@ -768,7 +811,6 @@ export default function AgentDetail() {
               <ProfileViewer
                 agent={currentAgent as AgentRecord}
                 refreshToken={profileRefreshToken}
-                preferredModel={activeProviderModel}
                 onOpenLibraryReview={() => setActiveTab('knowledge-library')}
               />
             ) : activeTab === 'challenges' ? (
@@ -776,7 +818,6 @@ export default function AgentDetail() {
                 agentId={currentAgent.id}
                 agentName={currentAgent.name}
                 agents={agents as unknown as AgentRecord[]}
-                activeModel={activeProviderModel}
                 onOpenLibraryReview={() => setActiveTab('knowledge-library')}
               />
             ) : activeTab === 'knowledge-graph' ? (

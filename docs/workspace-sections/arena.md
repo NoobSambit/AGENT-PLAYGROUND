@@ -15,7 +15,7 @@ The Arena workspace at `/simulation` runs structured multi-agent debates. It sup
   - seat overrides
   - prepare, save, launch, refresh, and cancel actions
   - archived-run picker and event expansion
-- The selected LLM provider is sent through the same client preference headers used by the workspace tabs.
+- The selected provider and model are sent through the same preference headers used by the workspace tabs. A selection in Arena carries over to Chat and structured generation.
 
 ## 3. End-to-end user workflow
 

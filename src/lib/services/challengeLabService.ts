@@ -33,7 +33,7 @@ import {
   type LibraryConsumerContext,
 } from '@/lib/services/libraryConsumerContext'
 import { generateText } from '@/lib/llm/provider'
-import { resolveProviderInfoModel } from '@/lib/llm/ollama'
+import { getLLMExecution, resolveLLMRuntime, resolveProviderInfoModel } from '@/lib/llm/runtime'
 import type { LLMProviderInfo } from '@/lib/llmConfig'
 import { detectTextLeakage } from '@/lib/services/outputQuality/flags'
 import { normalizeStringList, normalizeWhitespace, safeParseJsonWithExtraction } from '@/lib/services/outputQuality/normalizers'
@@ -670,7 +670,7 @@ async function generateAgentTurn(params: {
 
   return {
     content: cleanAgentTurnOutput(response.content, params.agent.name, params.run.participants.map((participant) => participant.name)),
-    providerInfo: response.providerInfo,
+    execution: response.execution,
   }
 }
 
@@ -1060,7 +1060,9 @@ export class ChallengeLabService {
     if (run.status === 'completed' || run.status === 'failed' || run.status === 'cancelled') return detail
     if (run.status === 'running') return detail
 
-    const resolvedProviderInfo = providerInfo ? await resolveProviderInfoModel(providerInfo) : providerInfo
+    const resolvedProviderInfo = providerInfo
+      ? await resolveProviderInfoModel(providerInfo)
+      : await resolveLLMRuntime()
     run.status = 'running'
     run.latestStage = 'prepare_context'
     run.provider = resolvedProviderInfo?.provider || run.provider
@@ -1140,7 +1142,6 @@ export class ChallengeLabService {
 
       if (!await startStage('execute_turns', 'Waiting on local or remote model calls for participant turns.')) return { run, events, participantResults: [] }
       const turnCount = this.turnCountFor(run.mode, run.executionBudget, run.participantIds.length)
-      let latestProviderInfo = resolvedProviderInfo
       for (let round = 1; round <= turnCount; round++) {
         for (const role of run.rolePackets) {
           if (await this.isCancelled(run.id)) {
@@ -1156,11 +1157,12 @@ export class ChallengeLabService {
             round,
             context: run.contextSummary || '',
             previousTurns: run.turns,
-            providerInfo: latestProviderInfo,
+            providerInfo: resolvedProviderInfo,
           })
-          latestProviderInfo = turnResult.providerInfo
-          run.provider = latestProviderInfo.provider
-          run.model = latestProviderInfo.model
+          if (turnResult.execution.executed) {
+            run.provider = turnResult.execution.executed.provider
+            run.model = turnResult.execution.executed.model
+          }
           const turn: ChallengeTurn = {
             id: generateId('challenge_turn'),
             agentId: participant.id,
@@ -1176,7 +1178,7 @@ export class ChallengeLabService {
             speakerType: 'agent',
             speakerAgentId: participant.id,
             speakerName: participant.name,
-            payload: { turn },
+            payload: { turn, execution: turnResult.execution },
           }))
         }
       }
@@ -1194,8 +1196,9 @@ export class ChallengeLabService {
       let judge: JudgePayload | null = null
       let rawJudge: string | undefined
       let degraded = false
+      const judgeCallStart = resolvedProviderInfo.calls.length
       try {
-        const judged = await judgeRun(run, events, latestProviderInfo)
+        const judged = await judgeRun(run, events, resolvedProviderInfo)
         judge = judged.parsed
         rawJudge = judged.raw
         degraded = !judge
@@ -1207,7 +1210,7 @@ export class ChallengeLabService {
       await appendEvent(run, events, makeEvent(run, 'judge_evaluation', 'evaluate_outputs', degraded ? 'Judge fallback applied' : 'Judge evaluation completed', report.verdictSummary, {
         speakerType: 'judge',
         scoreSnapshot: { overallScore: report.overallScore, perAgent: Object.fromEntries(report.scorecards.map((entry) => [entry.agentId, entry.totalScore])) },
-        payload: { report },
+        payload: { report, execution: resolvedProviderInfo.calls[judgeCallStart] ?? null },
       }))
       await completeStage('evaluate_outputs', 'Evaluation completed.')
 
@@ -1249,7 +1252,9 @@ export class ChallengeLabService {
       run.completedAt = new Date().toISOString()
       run.updatedAt = run.completedAt
       await persistRun(run)
-      await appendEvent(run, events, makeEvent(run, 'run_failed', 'failed', 'Run failed', run.failureReason))
+      await appendEvent(run, events, makeEvent(run, 'run_failed', 'failed', 'Run failed', run.failureReason, {
+        payload: { execution: getLLMExecution(resolvedProviderInfo, null) },
+      }))
       if (!run.progressAppliedAt) {
         const failedResults = run.participants.map((participant) => ({
           id: generateId('challenge_result'),

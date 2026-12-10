@@ -27,6 +27,9 @@ import { detectTextLeakage } from './outputQuality/flags'
 import { createRawModelOutput, normalizeWhitespace } from './outputQuality/normalizers'
 import { createValidationReport, validateSourceRefs } from './outputQuality/validators'
 import { AgentChain } from '@/lib/langchain/agentChain'
+import type { LLMConfig } from '@/lib/langchain/baseChain'
+import { FINAL_ANSWER_ERROR_MESSAGE, getFinalAnswerFailure } from '@/lib/llm/finality'
+import { executionFailure, getLLMExecution, LLMRuntimeError, resolveLLMRuntime, resolveProviderInfoModel, type LLMRequestRuntime } from '@/lib/llm/runtime'
 import { generateText } from '@/lib/llm/provider'
 import type { LLMProviderInfo } from '@/lib/llmConfig'
 import type {
@@ -1282,12 +1285,7 @@ async function generateScenarioBranchResponse(params: {
   probePrompt: string
   prompt: string
   history: Array<{ role: 'user' | 'assistant'; content: string }>
-  llmConfig: {
-    provider?: string
-    model?: string
-    temperature: number
-    maxTokens: number
-  }
+  llmConfig: LLMConfig & { runtime: LLMRequestRuntime }
   emotionalState: AgentRecord['emotionalState']
   branchPoint: ScenarioBranchPoint
   intervention?: ScenarioIntervention
@@ -1303,6 +1301,12 @@ async function generateScenarioBranchResponse(params: {
   rawModelOutput: string
 }> {
   const agentChain = AgentChain.getInstance(params.agentId)
+  const guard = (result: Awaited<ReturnType<typeof agentChain.generateResponse>>): string => {
+    if (result.failure) throw result.failure
+    const failure = getFinalAnswerFailure(result.response, result.finality)
+    if (failure) throw executionFailure(params.llmConfig.runtime, failure, FINAL_ANSWER_ERROR_MESSAGE)
+    return result.response
+  }
   const initial = await agentChain.generateResponse(
     params.prompt,
     params.history,
@@ -1313,14 +1317,14 @@ async function generateScenarioBranchResponse(params: {
     }
   )
 
-  let response = normalizeScenarioResponse(initial.response)
+  let rawModelOutput = guard(initial)
+  let response = normalizeScenarioResponse(rawModelOutput)
   let quality = evaluateScenarioProbeResponse({
     response,
     counterpartResponse: params.counterpartResponse,
     requireDivergence: params.requireDivergence,
     branchPointSummary: params.branchPoint.summary,
   })
-  let rawModelOutput = initial.response
 
   if (shouldForceScenarioRepair(quality, params.requireDivergence)) {
     const repairPrompt = buildScenarioRepairPrompt({
@@ -1349,7 +1353,8 @@ async function generateScenarioBranchResponse(params: {
       }
     )
 
-    response = normalizeScenarioResponse(repaired.response)
+    const repairedText = guard(repaired)
+    response = normalizeScenarioResponse(repairedText)
     const repairedQuality = evaluateScenarioProbeResponse({
       response,
       counterpartResponse: params.counterpartResponse,
@@ -1361,7 +1366,7 @@ async function generateScenarioBranchResponse(params: {
       repairAttempted: true,
       repairSucceeded: repairedQuality.pass,
     }
-    rawModelOutput = [initial.response, repaired.response].filter(Boolean).join('\n\n---REPAIR---\n\n')
+    rawModelOutput = [rawModelOutput, repairedText].filter(Boolean).join('\n\n---REPAIR---\n\n')
   }
 
   return {
@@ -1544,6 +1549,7 @@ export class ScenarioService {
     maxTurns?: number
     providerInfo?: LLMProviderInfo | null
   }): Promise<ScenarioRunRecord> {
+    const runtime = params.providerInfo ? await resolveProviderInfoModel(params.providerInfo) : await resolveLLMRuntime()
     const agent = await AgentService.getAgentById(params.agentId)
     if (!agent) {
       throw new Error(`Agent ${params.agentId} not found`)
@@ -1719,12 +1725,7 @@ export class ScenarioService {
       emotionalHistory: agent.emotionalHistory || [],
     }
 
-    const llmConfig = {
-      provider: params.providerInfo?.provider,
-      model: params.providerInfo?.model,
-      temperature: 0.3,
-      maxTokens: 420,
-    }
+    const llmConfig = { runtime, temperature: 0.3, maxTokens: 420, finalAnswer: true }
 
     const turns: ScenarioTurnResult[] = []
     const rawOutputs: string[] = []
@@ -1748,37 +1749,54 @@ export class ScenarioService {
         learningPromptContext,
       })
 
-      const baselineResponse = await generateScenarioBranchResponse({
-        agentId: agent.id,
-        agent,
-        probePrompt: probe.prompt,
-        prompt: baselinePrompt,
-        history: baselineHistory,
-        llmConfig,
-        emotionalState: workingBaselineAgent.emotionalState,
-        branchPoint,
-        relevantMemoryContext: memoryContext,
-        relationshipContext: relationshipSummary,
-        learningPromptContext,
-      })
+      let baselineResponse: Awaited<ReturnType<typeof generateScenarioBranchResponse>>
+      let alternateResponse: Awaited<ReturnType<typeof generateScenarioBranchResponse>>
+      try {
+        baselineResponse = await generateScenarioBranchResponse({
+          agentId: agent.id,
+          agent,
+          probePrompt: probe.prompt,
+          prompt: baselinePrompt,
+          history: baselineHistory,
+          llmConfig,
+          emotionalState: workingBaselineAgent.emotionalState,
+          branchPoint,
+          relevantMemoryContext: memoryContext,
+          relationshipContext: relationshipSummary,
+          learningPromptContext,
+        })
 
-      const alternateResponse = await generateScenarioBranchResponse({
-        agentId: agent.id,
-        agent,
-        probePrompt: probe.prompt,
-        prompt: alternatePrompt,
-        history: alternateHistory,
-        llmConfig,
-        emotionalState: workingAlternateAgent.emotionalState,
-        branchPoint,
-        intervention: params.intervention,
-        directives,
-        relevantMemoryContext: memoryContext,
-        relationshipContext: relationshipSummary,
-        learningPromptContext,
-        counterpartResponse: baselineResponse.response,
-        requireDivergence: true,
-      })
+        alternateResponse = await generateScenarioBranchResponse({
+          agentId: agent.id,
+          agent,
+          probePrompt: probe.prompt,
+          prompt: alternatePrompt,
+          history: alternateHistory,
+          llmConfig,
+          emotionalState: workingAlternateAgent.emotionalState,
+          branchPoint,
+          intervention: params.intervention,
+          directives,
+          relevantMemoryContext: memoryContext,
+          relationshipContext: relationshipSummary,
+          learningPromptContext,
+          counterpartResponse: baselineResponse.response,
+          requireDivergence: true,
+        })
+      } catch (error) {
+        if (!(error instanceof LLMRuntimeError)) throw error
+        await this.upsertScenarioRun({
+          ...draftRecord,
+          status: 'failed',
+          qualityStatus: 'failed',
+          failureReason: error.code,
+          probeSet: probes,
+          turns,
+          metadata: { ...draftRecord.metadata, execution: error.execution },
+          updatedAt: new Date().toISOString(),
+        })
+        throw error
+      }
 
       rawOutputs.push([
         `Probe ${probe.label} baseline:\n${baselineResponse.rawModelOutput}`,
@@ -1894,7 +1912,7 @@ export class ScenarioService {
       branchPoint,
       intervention: params.intervention,
       turns,
-      providerInfo: params.providerInfo,
+      providerInfo: runtime,
     }) || fallbackComparison
     comparison.baselineSummary = comparison.baselineSummary.trim() || fallbackComparison.baselineSummary
     comparison.alternateSummary = comparison.alternateSummary.trim() || fallbackComparison.alternateSummary
@@ -1941,6 +1959,7 @@ export class ScenarioService {
 
     const completedRecord: ScenarioRunRecord = {
       ...draftRecord,
+      ...(runtime ? { metadata: { ...draftRecord.metadata, execution: getLLMExecution(runtime) } } : {}),
       status: gate.pass ? 'complete' : 'failed',
       qualityStatus: gate.qualityStatus,
       qualityScore: evaluation.overallScore,

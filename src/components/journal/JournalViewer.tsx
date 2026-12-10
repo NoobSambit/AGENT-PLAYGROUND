@@ -278,6 +278,7 @@ function DraftSkeleton({ stageLabel, stillWorking }: { stageLabel: string; still
 
 export function JournalViewer({ agentId, agentName }: JournalViewerProps) {
   const selectedProvider = useLLMPreferenceStore((state) => state.provider)
+  const selectedModel = useLLMPreferenceStore((state) => state.model)
   const [mode, setMode] = useState<'compose' | 'archive'>('compose')
   const [bootstrap, setBootstrap] = useState<JournalBootstrapPayload | null>(null)
   const [detail, setDetail] = useState<JournalSessionDetail | null>(null)
@@ -419,9 +420,7 @@ export function JournalViewer({ agentId, agentName }: JournalViewerProps) {
 
       const generated = await parseResponse<JournalSessionDetail>(await fetch(`/api/agents/${agentId}/journal/sessions/${session.id}/generate`, {
         method: 'POST',
-        headers: {
-          ...buildLLMPreferenceHeaders(selectedProvider),
-        },
+        headers: buildLLMPreferenceHeaders(selectedProvider, selectedModel),
       }))
 
       setDetail(generated)

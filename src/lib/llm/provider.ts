@@ -1,9 +1,17 @@
 import {
   getConfiguredLLMProvider,
+  getOllamaBaseUrl,
   type LLMProviderInfo,
 } from '@/lib/llmConfig'
-import { getOllamaBaseUrl } from '@/lib/llmConfig'
-import { resolveProviderInfoModel } from '@/lib/llm/ollama'
+import {
+  executionFailure,
+  LLMRuntimeError,
+  recordLLMCall,
+  resolveLLMRuntime,
+  resolveProviderInfoModel,
+  type LLMCallReceipt,
+} from '@/lib/llm/runtime'
+import { readLLMFinality, type LLMFinality } from '@/lib/llm/finality'
 
 export interface LLMMessage {
   role: 'system' | 'user' | 'assistant'
@@ -16,6 +24,7 @@ export interface GenerateTextOptions {
   maxTokens?: number
   timeoutMs?: number
   providerInfo?: LLMProviderInfo | null
+  finalAnswer?: boolean
 }
 
 export function requireConfiguredProvider(): LLMProviderInfo {
@@ -40,103 +49,94 @@ export async function generateText({
   maxTokens = 1000,
   timeoutMs = 60000,
   providerInfo: providerOverride = null,
-}: GenerateTextOptions): Promise<{ content: string; providerInfo: LLMProviderInfo }> {
-  const requestedProviderInfo = providerOverride || requireConfiguredProvider()
-  const providerInfo = await resolveProviderInfoModel(requestedProviderInfo)
-  const controller = new AbortController()
-  const timeout = setTimeout(() => controller.abort(new Error(`LLM request timed out after ${timeoutMs}ms`)), timeoutMs)
+  finalAnswer = false,
+}: GenerateTextOptions): Promise<{ content: string; providerInfo: LLMProviderInfo; execution: LLMCallReceipt; finality?: LLMFinality }> {
+  const runtime = providerOverride ? await resolveProviderInfoModel(providerOverride) : await resolveLLMRuntime()
+  const { provider, model } = runtime
+  const signal = AbortSignal.timeout(timeoutMs)
+  const headers = { 'Content-Type': 'application/json' }
 
   try {
-    if (providerInfo.provider === 'gemini') {
-      const response = await fetch(
-        `https://generativelanguage.googleapis.com/v1beta/models/${providerInfo.model}:generateContent?key=${process.env.GOOGLE_AI_API_KEY}`,
+    let response: Response
+    if (provider === 'gemini') {
+      response = await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${process.env.GOOGLE_AI_API_KEY}`,
         {
           method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-          },
+          headers,
           body: JSON.stringify({
-            contents: [
-              {
-                role: 'user',
-                parts: [{ text: buildSinglePrompt(messages) }],
-              },
-            ],
-            generationConfig: {
-              temperature,
-              maxOutputTokens: maxTokens,
-            },
+            contents: [{ role: 'user', parts: [{ text: buildSinglePrompt(messages) }] }],
+            generationConfig: { temperature, maxOutputTokens: maxTokens },
           }),
-          signal: controller.signal,
-        }
+          signal,
+        },
       )
-
-      if (!response.ok) {
-        throw new Error(`Gemini API error: ${response.status} ${await response.text()}`)
-      }
-
-      const data = await response.json()
-      return {
-        content: data.candidates?.[0]?.content?.parts?.[0]?.text || '',
-        providerInfo,
-      }
-    }
-
-    if (providerInfo.provider === 'groq') {
-      const response = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+    } else if (provider === 'groq') {
+      response = await fetch('https://api.groq.com/openai/v1/chat/completions', {
         method: 'POST',
-        headers: {
-          Authorization: `Bearer ${process.env.GROQ_API_KEY}`,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-          model: providerInfo.model,
-          messages,
-          temperature,
-          max_tokens: maxTokens,
-        }),
-        signal: controller.signal,
+        headers: { ...headers, Authorization: `Bearer ${process.env.GROQ_API_KEY}` },
+        body: JSON.stringify({ model, messages, temperature, max_tokens: maxTokens }),
+        signal,
       })
-
-      if (!response.ok) {
-        throw new Error(`Groq API error: ${response.status} ${await response.text()}`)
-      }
-
-      const data = await response.json()
-      return {
-        content: data.choices?.[0]?.message?.content || '',
-        providerInfo,
-      }
+    } else {
+      response = await fetch(`${getOllamaBaseUrl()}/api/chat`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          model,
+          messages,
+          stream: false,
+          ...(finalAnswer ? { think: false } : {}),
+          options: { temperature, num_predict: maxTokens },
+        }),
+        signal,
+      })
     }
-
-    const response = await fetch(`${getOllamaBaseUrl()}/api/chat`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        model: providerInfo.model,
-        messages,
-        stream: false,
-        options: {
-          temperature,
-          num_predict: maxTokens,
-        },
-      }),
-      signal: controller.signal,
-    })
 
     if (!response.ok) {
-      throw new Error(`Ollama API error: ${response.status} ${await response.text()}`)
+      const detail = await response.text()
+      if (provider === 'ollama' && (response.status === 404 || /unable to load|failed to load|could not load/i.test(detail))) {
+        recordLLMCall(runtime, runtime, null)
+        throw executionFailure(runtime, 'OLLAMA_MODEL_LOAD_FAILED',
+          'Ollama could not load the selected model. Retry or choose another installed model.')
+      }
+      throw new Error(`Provider returned HTTP ${response.status}`)
     }
 
     const data = await response.json()
-    return {
-      content: data.message?.content || '',
-      providerInfo,
+    const content = provider === 'gemini'
+      ? data.candidates?.[0]?.content?.parts?.[0]?.text
+      : provider === 'groq'
+        ? data.choices?.[0]?.message?.content
+        : data.message?.content
+    const guardedOllama = finalAnswer && provider === 'ollama'
+    const finality = guardedOllama ? readLLMFinality(provider, data) : undefined
+    if (finality && typeof data.message?.thinking === 'string' && data.message.thinking.trim() &&
+        !(typeof content === 'string' && content.trim())) {
+      finality.reasoningOnly = true
     }
-  } finally {
-    clearTimeout(timeout)
+    if (finality && Array.isArray(data.message?.tool_calls) && data.message.tool_calls.length) {
+      finality.status = 'incomplete'
+      finality.finishReason = 'tool_calls'
+    }
+    const reportedModel = provider === 'gemini' ? data.modelVersion : data.model
+    const executed = guardedOllama || (typeof content === 'string' && content.trim())
+      ? { provider, model: typeof reportedModel === 'string' && reportedModel ? reportedModel : model }
+      : null
+    return {
+      content: typeof content === 'string' ? content : '',
+      providerInfo: executed ?? { provider, model },
+      execution: recordLLMCall(runtime, runtime, executed),
+      ...(finality ? { finality } : {}),
+    }
+  } catch (error) {
+    if (error instanceof LLMRuntimeError) throw error
+    recordLLMCall(runtime, runtime, null)
+    throw executionFailure(
+      runtime,
+      signal.aborted ? 'LLM_INVOCATION_TIMEOUT' : 'LLM_INVOCATION_FAILED',
+      signal.aborted ? 'The provider timed out. Retry the request.' : 'The provider call failed. Check the selected provider and retry.',
+    )
   }
 }
 

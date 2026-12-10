@@ -2,7 +2,7 @@
 
 **The first product fixes are model selection and Chat admission.** All eight stock replies began with “Thinking Process,” seven passed validation, and all eight entered agent history. Improving recall or the downstream prompts alone would leave the application learning from those replies. The execution order below puts a replay in place first so these repairs have a measurable baseline.
 
-**Baseline.** Current checkout `5dbe018` on `main`. The diff from audited runtime `2f9b506` contains only audit and documentation changes. No later runtime fix accounts for a December failure. Evidence below distinguishes **stock** (ordinary app/browser), **diagnostic live** (real Qwen inference through the local thinking-disabled proxy), **fixture** (substituted responses or direct extractor input, with real application persistence), and **inspection** (a code path whose outcome was not independently exercised). The April and July runs used different code, prompts and Qwen 2.5. They establish controls, not a model comparison. [Audit index](README.md)
+**Audit baseline.** The original handoff was prepared at `5dbe018` on `main`. The diff from audited runtime `2f9b506` contains only audit and documentation changes. No later runtime fix accounts for a December failure. Evidence below distinguishes **stock** (ordinary app/browser), **diagnostic live** (real Qwen inference through the local thinking-disabled proxy), **fixture** (substituted responses or direct extractor input, with real application persistence), and **inspection** (a code path whose outcome was not independently exercised). The April and July runs used different code, prompts and Qwen 2.5. They establish controls, not a model comparison. [Audit index](README.md)
 
 | Priority | Root cause | Deciding evidence | Affected workflows |
 | --- | --- | --- | --- |
@@ -21,9 +21,9 @@
 
 | Step | Implement and verify | Technical slice | Earlier contracts exercised directly | State and verification evidence |
 | --- | --- | --- | --- | --- |
-| [01](08-coding-agent-prompts.md#step-01) | Make the replay detect the captured failures and provide the cumulative test command | 11 | Historical positive and negative controls | Pending |
-| [02](08-coding-agent-prompts.md#step-02) | Resolve, select and report the model actually invoked | 1 | 01 replay and case accounting | Pending |
-| [03](08-coding-agent-prompts.md#step-03) | Gate Chat acceptance and every assistant-derived write | 2 | 02 model selection, fallback and failure receipts | Pending |
+| [01](08-coding-agent-prompts.md#step-01) | Make the replay detect the captured failures and provide the cumulative test command | 11 | Historical positive and negative controls | **PASS** · `npm run quality:verify-fixes -- --through=1` · 7 evaluated, 7 passed, 0 skipped. [Step 01 verification](#step-01-verification) |
+| [02](08-coding-agent-prompts.md#step-02) | Resolve, select and report the model actually invoked | 1 | 01 replay and case accounting | **PASS** · `npm run quality:verify-fixes -- --through=2` · Step 01 7/7, Step 02 10/10, 0 skipped. Chromium and one stock Qwen inference verified. [Step 02 verification](#step-02-verification) |
+| [03](08-coding-agent-prompts.md#step-03) | Gate Chat acceptance and every assistant-derived write | 2 | 02 model selection, fallback and failure receipts | **PASS** · `npm run quality:verify-fixes -- --through=3` · 7/7, 10/10, 16/16, zero skips. Chromium retry and one stock Qwen final answer verified. [Step 03 verification](#step-03-verification) |
 | [04](08-coding-agent-prompts.md#step-04) | Store and recall current user facts, corrections and hypotheticals | 6, Memory | 02–03 real model path and accepted turns | Pending |
 | [05](08-coding-agent-prompts.md#step-05) | Enforce Library eligibility, claim support and retirement | 6, Library | 03–04 tool and repair prompts, history and recall | Pending |
 | [06](08-coding-agent-prompts.md#step-06) | Bound Dream/Profile calls and persist terminal attempts | 5 | 02 resolved runner, 03–05 setup turns and prompt inputs | Pending |
@@ -37,9 +37,117 @@
 | [14](08-coding-agent-prompts.md#step-14) | Verify accessible browser workflows and agent-local Timeline outcomes | 10 | 02–13 the states, sources and events rendered in the browser | Pending |
 | [15](08-coding-agent-prompts.md#step-15) | Run integrated acceptance on the final checkout and close verification gaps | 11 + all slices | 01–14 on the same code | Pending |
 
-**For the implementing agent.** Replace Pending in the last cell of each completed step with PASS, the exact cumulative command, and a short result or relative evidence path. Record the code revision plus a fingerprint of uncommitted implementation/test files in the referenced evidence. Include the required live or browser result when the step calls for one. On interruption record the last failing assertion, work in progress and the next executable check. This table starts empty of implementation results. The historical evidence in the technical slices predates these fixes.
+**For the implementing agent.** Replace Pending in the last cell of each completed step with PASS, the exact cumulative command, and a short result or relative evidence path. Record the code revision plus a fingerprint of uncommitted implementation/test files in the referenced evidence. Include the required live or browser result when the step calls for one. On interruption record the last failing assertion, work in progress and the next executable check. The historical evidence in the technical slices predates these fixes.
 
 **Implementation defaults.** Apply the documented run-local semantics to sandboxed Arena. Ordinary Chat “remember” requests write to Memory and name that destination. Keep uncertain historical repairs read-only unless there is separately authorized, attributable recovery. These choices resolve the two design branches below for this fix sequence. Use the existing permissions process if an operation genuinely needs access.
+
+### Step 01 verification
+
+Verified on December 10, 2026 against base revision `98436313403d446528fba5c2b5cc8423736ff8ca` with the Step 01 working-tree changes. The following command produces fingerprint `1081e4914bd31d174bde4da798994c564ea42c673d85ce1deb40b370ed7e06dc`.
+
+```bash
+sha256sum package.json scripts/quality/shared.mjs scripts/quality/verify-fixes.mjs \
+  scripts/quality/suites/01-audit-replay.test.mjs \
+  scripts/quality/fixtures/december-2026-audit.json scripts/quality/fixtures/clean-chat.json | sha256sum
+```
+
+**Offline fixture replay.** `npm run quality:verify-fixes -- --through=1` exited 0 with 7 attempted, 7 evaluated, 7 passed, and 0 skipped. A clean export with no installed dependencies, environment files, or local audit captures gave the same result. The replay ran on Node 26.13.1 and the runner also passed on Node 20.0.0.
+
+- Chat evaluated eight archived assistant replies and detected eight drafts. Seven had validation passes. One failed candidate appeared in the archived transcript. The explicit blunt-feedback case exposed a draft leak. The other seven prompts were outside that check's scope. The clean final answer in the positive control had zero draft leaks.
+- Artifact structure checks evaluated two Creative draft records and two Journal draft records. All four passed the structural check. There were zero Dream artifacts, so the replay reported missing coverage. The Step 01 assertion verifies that this gap is detected.
+- The original Chat bundle yielded the same eight leaks, seven validation passes, and one blunt-feedback case. Its failed candidate was `message_fa96421b995348cfbd0ec302d5f97067`. [Chat audit](02-chat-memory-and-state.md)
+
+**Harness failure and recovery checks.** These mutations ran only in the disposable clean export.
+
+| Command | Input change | Actual result |
+| --- | --- | --- |
+| `npm run quality:verify-fixes -- --through=1` | Set the expected archived leak count to 9 | Exit 1. Observed 8 leaks. 6 cases passed and 1 failed. |
+| `npm run quality:verify-fixes -- --through=2` | Request Step 02 before it has a registered suite | Exit 1. Step 01 passed all 7 cases and Step 02 reported a missing suite. |
+| `npm run quality:verify-fixes -- --through=1` | Mark the clean-answer case skipped | Exit 1. 6 evaluated and 1 skipped. |
+| `npm run quality:verify-fixes -- --through=1` | Replace the suite with an empty module | Exit 1. 0 evaluated cases. |
+| `npm run quality:verify-fixes -- --through=1` | Remove all Creative records | Exit 1. Required Creative coverage was missing. |
+| `npm run quality:verify-fixes -- --through=1` | Restore the suite and fixture | Exit 0. All 7 cases passed again. |
+
+**Legacy replay baseline.** The commands below ran offline against the original December bundle. The old Chat rule evaluated zero directness cases and reported zero generic-opener violations. The artifact validator reported 2 Creative, 2 Journal, and 0 Dream records with zero structural failures. The legacy presets preserve the April Qwen 2.5 comparison. The model argument below labels the December capture.
+
+```bash
+node scripts/quality/replay-agent-output-audit.mjs \
+  --audit=tmp/output-audit-2026-12-08/replay-fixture.json \
+  --provider=ollama --model=hf.co/unsloth/Qwen3.5-9B-GGUF:IQ4_XS
+node scripts/quality/validate-persisted-artifacts.mjs \
+  --audit=tmp/output-audit-2026-12-08/replay-fixture.json
+```
+
+`npm run lint` exited 0 with the existing unused `_agent` warning in `agentChain.ts`. `NEXT_TELEMETRY_DISABLED=1 npm run build` exited 0. Step 02 begins runtime verification and repairs.
+
+### Step 02 verification
+
+Verified on December 10, 2026 on base `98436313403d446528fba5c2b5cc8423736ff8ca` with Steps 01 and 02 in the working tree. The implementation and test fingerprint was `e30226c968efd75d3814b3e1d307cef5bf793ad450822ffbdc73aa872df22cb4`.
+
+```bash
+git ls-files -m -o --exclude-standard -z -- src package.json scripts/quality \
+  | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum
+npm run quality:verify-fixes -- --through=2
+```
+
+**Archived baseline.** The Arena selector wrote an Ollama provider cookie without a model. Chat displayed the agent's historical Qwen tag, sent no model header, and persisted a fallback labeled `llama3.2`. The new resolver takes its selection from the request and inventory. The Chat transcript preserves historical labels with unknown execution. [Browser audit](04-ui-and-readable-output.md#p0--the-visible-provider-selection-can-send-chat-to-an-uninstalled-model)
+
+**Deterministic HTTP and PostgreSQL.** The cumulative command exited 0. Step 01 evaluated 7 cases and Step 02 evaluated 10, with no skips. All mutations used isolated PostgreSQL data and the real API routes.
+
+- The Ollama provider-only cookie resolved to the installed `qwen3.5:4b-fixture` despite the configured and historical `llama3.2:historical` label. Chat used one inventory lookup and persisted its confirmed model on assistant message `message_8792971f324e43f5bd52ffd763b8beca`. A fresh transcript and the PostgreSQL row returned the same receipt.
+- Journal session `journal_session_28801fb7940746ed83095d88d0d11477` reached ready with two calls using the selected tag. Fresh detail and the database join confirmed the draft receipt on `journal_event_5e9d540b60564a4c89ead052a02f946d` and the final entry `journal_entry_0481d13fe2f04fa6b2d323bc39bc99a8`.
+- Missing tag, empty inventory, and offline Ollama returned `409 OLLAMA_MODEL_UNAVAILABLE`, `503 OLLAMA_NO_MODELS`, and `503 OLLAMA_UNREACHABLE`. Each left zero assistant rows and issued zero generation calls. An advertised tag that failed to load produced a Journal 502 and a Chat fallback with an operational error. Both recorded a failed attempt with null execution. Step 03 owns Chat fallback admission.
+- Interleaved requests completed with separate tags and stored receipts on `message_67288570160f47aa8929762269366036` and `message_21c11b1b36d24ee092dcefb319fde70f`. The compatibility SSE terminal event reported its executed tag. A Gemini quota failure followed by Groq success stored Gemini as attempted and Groq as executed on `message_7cb607d52b814faf8e84fe60e6808f4f`.
+
+- Challenge exposed a lost runtime receipt during the before/after type comparison. An independent diagnosis traced it to feeding the turn's provider-reported alias back into the resolver. On the pre-fix service, `node --test --test-name-pattern='Challenge keeps' scripts/quality/suites/02-runtime.test.mjs` observed one provider call where two were required. The cumulative rerun made both calls with the selected tag and one inventory lookup. The first execution receipt retained the distinct served alias. The isolated readback carried both receipts on turn event `challenge_event_c4a6a92b4fb0467aa7def8f57524f2b6` and judge event `challenge_event_ebb4451110344e9ca33e0e0ff505748b`.
+
+**Chromium with provider fixtures.** At 1440×1000 in dark mode, Arena selected Ollama and `qwen3.5:4b-fixture`. Chat showed that tag after reload, sent it in the request, and displayed the same model on the new assistant reply. Journal sent the same selection and reached ready. At 390×844 in dark mode, removing the selected alternate tag displayed an actionable error, returned 409 on Send, and preserved the draft text. The browser reported zero page errors. Chat message `message_a9a3df6e420444b7824e63b9757633ea` and Journal session `journal_session_8b24736db43b42a39763fc944e57a20c` matched the browser and provider receipts.
+
+**Stock local inference.** An isolated app used Ollama 0.40.21 and the installed `hf.co/unsloth/Qwen3.5-9B-GGUF:IQ4_XS` tag at digest prefix `221ab421da3f6ab7`. Ollama recorded one successful `POST /api/chat` and a 384 MiB prompt cache cap. The requested, resolved, attempted, and executed names agreed in the API, transcript readback, and PostgreSQL for `message_c00759850e0843a686169dd7fbabb8c5`. The one-word prompt produced a 1,353-character reply. Final-answer behavior is the Step 03 acceptance boundary.
+
+```bash
+STEP02_PLAYWRIGHT_MODULE=/home/noobsambit/.npm/_npx/0cf6ff1fad43f633/node_modules/playwright/index.mjs \
+  node --input-type=module < tmp/output-quality-fixes/step-02-browser.mjs.txt
+node --input-type=module < tmp/output-quality-fixes/step-02-live.mjs.txt
+npm run lint
+NEXT_TELEMETRY_DISABLED=1 npm run build
+```
+
+Lint and build exited 0. Lint retained the existing unused `_agent` warning. A separate `tsc --noEmit --incremental false --pretty false` run still exited 2 with 94 baseline diagnostics. The clean base had 96, including two Scenario model-config diagnostics resolved by this step. The final comparison found zero new diagnostics. The detailed HTTP, browser, live, and typecheck receipts are under `tmp/output-quality-fixes/`.
+
+### Step 03 verification
+
+Verified on December 10, 2026 on base `98436313403d446528fba5c2b5cc8423736ff8ca` with Steps 01 through 03 in the working tree. Implementation and test fingerprint `c29029f0f4651a6c59f3b4a2e1de1b763240a4228af7fec362865194af7ffdf2`.
+
+```bash
+git ls-files -m -o --exclude-standard -z -- src package.json scripts/quality \
+  | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum
+npm run quality:verify-fixes -- --through=3
+```
+
+**Baseline and cumulative result.** Step 02 reproduced a stored fallback after an advertised model failed to load. Its stock one-word check also recorded a 1,353-character reply. The cumulative command exited 0 after evaluating 7 Step 01 cases, 10 Step 02 cases, and 16 Step 03 cases with zero skips. Step 03 included all eight stock-shaped inputs with controlled outputs and a complete three-bullet reply. The factual-recall acceptance check is assigned to Step 04.
+
+- **Rejected Chat.** Outage was 503 with zero provider calls. Load failure, reasoning-only output, scratch headings, length termination, validator exception, and malformed repair returned 502. Each retained one user prompt and zero assistant rows. PostgreSQL snapshots showed zero deltas in conversation episodes, summaries, memory graph, agent emotion and traits, learning, interaction counters, and Library usage. Timeline readback had the prompt and zero assistant turns. The outage prompt ID was `message_60161ce38380b2700088232ffb911f47` and the validator-fault prompt ID was `message_ec3dc29d4a9d06e55d73109a32dca60c`.
+- **Accepted repair and downstream context.** The repair produced assistant `message_d772fee6aff8156595945f2ddaf03f83` and episode `memory_aeef443cc6244f0da7175778b4586cd3`. Prompt appraisal referenced its user message. Response appraisal referenced the accepted assistant message. The next Chat prompt and Creative session `creative_session_a7c8724a2a824610bd076c6361aa17ba` used the accepted text and excluded rejected output and the seeded legacy failed message and linked summary.
+- **Replay and rollback.** A concurrent request returned 409 while the first invocation was held. The first HTTP connection was aborted, and a replay returned the stored assistant `message_297f18da7a30f631da9fb226efb0461d` without another provider call. The database retained one contribution and one Library usage event. A late agent counter write fault rolled back the assistant and related effects. Retrying user `message_c8ce9030bd34fa2b27c91d2a0d7e9ea3` committed assistant `message_3decdc8566f1c0a2e264865492bd0e84` and one Library usage event.
+- **Tool, provider, and stream paths.** A completed summary and successful direct recovery from a clipped tool output retained their final execution receipts. Gemini quota failure followed by Groq success saved assistant `message_3f77814d6a6200c505030aa0c86efd19` with both provider attempts. Agent-scoped and unscoped SSE emitted the accepted repair and produced a terminal error with no content for a truncated answer.
+
+**Chromium.** In dark mode at 1440×1000, a scratch reply failed with zero visible assistant messages. At 390×844 after reload, the same prompt appeared once with Retry. Retrying with the alternate selected model reused turn `a0228632-bf34-4d5e-a7a9-07f0e338f8b3` and user message `message_275af22d781a8c4b6b514883c27078c4`. The transcript and PostgreSQL had one accepted assistant `message_9d0d824d64287a39577efed5cfc42b09` and one episode `memory_a8b5f8dcd0e14434a029c3851ba2cd5d`. The Step 02 Arena-to-Chat-to-Journal journey passed again on this checkout.
+
+**Stock receipt rerun.** Ollama 0.40.21 executed one inference on `hf.co/unsloth/Qwen3.5-9B-GGUF:IQ4_XS` at digest prefix `221ab421da3f6ab7`. The Chat route received `COPPER` with finish reason `stop`. Fresh transcript and PostgreSQL agreed on that receipt for assistant `message_a6f1b032e84bb9ca709600ed4c5b6f71`. The runner confirmed the 384 MiB prompt-cache cap. This repeats the single-call Step 02 smoke through the new admission path.
+
+```bash
+STEP02_PLAYWRIGHT_MODULE=/home/noobsambit/.npm/_npx/0cf6ff1fad43f633/node_modules/playwright/index.mjs \
+  node --input-type=module < tmp/output-quality-fixes/step-02-browser.mjs.txt
+STEP03_PLAYWRIGHT_MODULE=/home/noobsambit/.npm/_npx/0cf6ff1fad43f633/node_modules/playwright/index.mjs \
+  node --input-type=module < tmp/output-quality-fixes/step-03-browser.mjs.txt
+node --input-type=module < tmp/output-quality-fixes/step-03-live.mjs.txt
+npm run lint
+NEXT_TELEMETRY_DISABLED=1 npm run build
+./node_modules/.bin/tsc --noEmit --incremental false --pretty false
+```
+
+Lint and build exited 0. Standalone type checking returned its existing 94 diagnostics with zero additions. The HTTP suite applied the existing migrations in disposable PostgreSQL. Stable-key replay and atomic rollback were verified on PostgreSQL. The legacy Firestore path uses a process-local turn guard. The detailed receipts are under `tmp/output-quality-fixes/`.
 
 ## Technical slices
 

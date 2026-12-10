@@ -57,11 +57,12 @@ async function getMessageByIdFromFirestore(id: string): Promise<MessageRecord | 
   return docSnap.exists() ? firestoreDocToMessage(docSnap) : null
 }
 
-async function getMessagesByAgentIdFromFirestore(agentId: string): Promise<MessageRecord[]> {
+async function getMessagesByAgentIdFromFirestore(agentId: string, maxRecent?: number): Promise<MessageRecord[]> {
   const snapshot = await getDocs(query(
     collection(db, MESSAGES_COLLECTION),
     where('agentId', '==', agentId),
-    orderBy('timestamp', 'asc')
+    orderBy('timestamp', maxRecent ? 'desc' : 'asc'),
+    ...(maxRecent ? [limit(maxRecent)] : []),
   ))
   return snapshot.docs.map(firestoreDocToMessage)
 }
@@ -104,6 +105,18 @@ async function deleteMessageInFirestore(id: string): Promise<void> {
 }
 
 export class MessageService {
+  static async getRecentMessagesByAgentId(agentId: string, limitCount: number): Promise<MessageRecord[]> {
+    return readsFromPostgres(getPersistenceMode())
+      ? MessageRepository.listRecentByAgentId(agentId, limitCount)
+      : getMessagesByAgentIdFromFirestore(agentId, limitCount)
+  }
+
+  static async getMessagesByIds(ids: string[]): Promise<MessageRecord[]> {
+    if (readsFromPostgres(getPersistenceMode())) return MessageRepository.listByIds(ids)
+    const results = await Promise.all(ids.map(getMessageByIdFromFirestore))
+    return results.filter((message): message is MessageRecord => message !== null)
+  }
+
   static async getAllMessages(): Promise<MessageRecord[]> {
     try {
       if (readsFromPostgres(getPersistenceMode())) {
@@ -169,10 +182,10 @@ export class MessageService {
     }
   }
 
-  static async createMessage(messageData: CreateMessageData): Promise<MessageRecord | null> {
+  static async createMessage(messageData: CreateMessageData, id = generateId('message')): Promise<MessageRecord | null> {
     try {
       const record: MessageRecord = {
-        id: generateId('message'),
+        id,
         agentId: messageData.agentId,
         content: messageData.content,
         type: messageData.type,
@@ -248,7 +261,7 @@ export class MessageService {
         return true
       }
 
-      await runMirroredWrite({
+      return await runMirroredWrite({
         entityType: 'message',
         entityId: id,
         operation: 'update',
@@ -260,7 +273,6 @@ export class MessageService {
             }
           : undefined,
       })
-      return true
     } catch (error) {
       console.error('Error updating message:', error)
       return false

@@ -2,6 +2,7 @@ import { buildMessageRenderData } from '@/lib/chat/rendering'
 import { generateId } from '@/lib/db/utils'
 import { getPersistenceMode, readsFromPostgres, writesToFirestore, writesToPostgres } from '@/lib/db/persistence'
 import { generateText } from '@/lib/llm/provider'
+import { resolveProviderInfoModel } from '@/lib/llm/runtime'
 import type { LLMProviderInfo } from '@/lib/llmConfig'
 import {
   getDreamSessionDetailFromFirestore,
@@ -418,6 +419,9 @@ class DreamService {
   async generateSession(agentId: string, sessionId: string, providerInfo: LLMProviderInfo | null): Promise<DreamSessionDetail> {
     if (!providerInfo) throw new Error('LLM provider not configured')
 
+    const runtime = await resolveProviderInfoModel(providerInfo)
+    providerInfo = runtime
+
     const agent = await AgentService.getAgentById(agentId)
     if (!agent) throw new Error('Agent not found')
 
@@ -501,7 +505,7 @@ class DreamService {
       agent,
       session,
       llmResponse: draftResponse.content,
-      providerInfo,
+      providerInfo: draftResponse.providerInfo,
       version: 1,
       artifactRole: 'draft',
     })
@@ -514,6 +518,7 @@ class DreamService {
       status: 'completed',
       summary: `Generated draft "${candidateDream.title}".`,
       payload: {
+        execution: draftResponse.execution,
         dreamId: candidateDream.id,
         sceneCount: candidateDream.scenes.length,
         normalization: candidateDream.normalization,
@@ -536,6 +541,7 @@ class DreamService {
       createdAt: new Date().toISOString(),
     })
 
+    const draftEvaluationStart = runtime.calls.length
     let evaluation = candidateDream.validation?.pass
       ? await this.evaluateDream(agent, session, candidateDream, providerInfo)
       : this.createBlockedEvaluation(candidateDream.validation || createValidationReport({ validatorVersion: DREAM_VALIDATOR_VERSION }))
@@ -558,6 +564,7 @@ class DreamService {
       status: 'completed',
       summary: evaluation.evaluatorSummary,
       payload: {
+        execution: runtime.calls[draftEvaluationStart] ?? null,
         dreamId: candidateDream.id,
         evaluation,
         validation: candidateDream.validation,
@@ -586,7 +593,7 @@ class DreamService {
         agent,
         session,
         llmResponse: repairResponse.content,
-        providerInfo,
+        providerInfo: repairResponse.providerInfo,
         version: 2,
         artifactRole: 'repair',
         sourceDreamId: candidateDream.id,
@@ -621,6 +628,8 @@ class DreamService {
         }).pass ? 'completed' : 'failed',
         summary: evaluation.pass ? 'Repair pass improved symbolism and grounding enough for review.' : 'Repair pass still failed the dream quality gate.',
         payload: {
+          execution: repairResponse.execution,
+          evaluationExecution: runtime.calls.at(-1) === repairResponse.execution ? null : runtime.calls.at(-1),
           dreamId: candidateDream.id,
           evaluation,
           validation: candidateDream.validation,
@@ -670,6 +679,7 @@ class DreamService {
       status: gate.pass ? 'completed' : 'failed',
       summary: gate.pass ? 'Dream draft is ready for review and explicit save.' : 'Dream draft failed the quality gate and requires regeneration.',
       payload: {
+        executionCalls: [...runtime.calls],
         dreamId: finalDream.id,
         evaluation,
         validation: finalDream.validation,

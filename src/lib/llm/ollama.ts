@@ -1,79 +1,29 @@
-import { getOllamaBaseUrl, type LLMProviderInfo } from '@/lib/llmConfig'
+import { getOllamaBaseUrl } from '@/lib/llmConfig'
 
-interface OllamaTagResponse {
-  models?: Array<{
-    name?: string
-    model?: string
-  }>
+export interface OllamaInventory {
+  status: 'ready' | 'empty' | 'unreachable'
+  models: string[]
 }
 
-function normalizeModelName(value: string): string {
-  return value.trim().toLowerCase()
-}
-
-function stripTag(value: string): string {
-  return normalizeModelName(value).split(':')[0]
-}
-
-function findMatchingModel(requestedModel: string, availableModels: string[]): string | null {
-  const normalizedRequested = normalizeModelName(requestedModel)
-  const requestedBase = stripTag(requestedModel)
-
-  for (const model of availableModels) {
-    if (normalizeModelName(model) === normalizedRequested) {
-      return model
-    }
-  }
-
-  for (const model of availableModels) {
-    if (stripTag(model) === requestedBase) {
-      return model
-    }
-  }
-
-  return null
-}
-
-export async function listOllamaModels(): Promise<string[]> {
+export async function getOllamaInventory(): Promise<OllamaInventory> {
   try {
     const response = await fetch(`${getOllamaBaseUrl()}/api/tags`, {
-      method: 'GET',
       cache: 'no-store',
+      signal: AbortSignal.timeout(2500),
     })
 
-    if (!response.ok) {
-      return []
-    }
+    if (!response.ok) return { status: 'unreachable', models: [] }
 
-    const data = await response.json() as OllamaTagResponse
-    if (!Array.isArray(data.models)) {
-      return []
-    }
+    const data = await response.json() as { models?: Array<{ name?: string; model?: string }> }
+    if (!Array.isArray(data.models)) return { status: 'unreachable', models: [] }
 
-    return data.models
-      .map((entry) => String(entry.name || entry.model || '').trim())
-      .filter(Boolean)
+    const models = [...new Set(data.models
+      .map((entry) => entry?.name || entry?.model)
+      .filter((model): model is string => typeof model === 'string' && Boolean(model.trim()))
+      .map((model) => model.trim()))]
+
+    return { status: models.length ? 'ready' : 'empty', models }
   } catch {
-    return []
-  }
-}
-
-export async function resolveOllamaModel(requestedModel: string): Promise<string> {
-  const availableModels = await listOllamaModels()
-  if (availableModels.length === 0) {
-    return requestedModel
-  }
-
-  return findMatchingModel(requestedModel, availableModels) || availableModels[0]
-}
-
-export async function resolveProviderInfoModel(providerInfo: LLMProviderInfo): Promise<LLMProviderInfo> {
-  if (providerInfo.provider !== 'ollama') {
-    return providerInfo
-  }
-
-  return {
-    ...providerInfo,
-    model: await resolveOllamaModel(providerInfo.model),
+    return { status: 'unreachable', models: [] }
   }
 }

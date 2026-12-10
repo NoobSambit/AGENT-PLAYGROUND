@@ -1,7 +1,8 @@
 import { getPersistenceMode, readsFromPostgres, writesToFirestore, writesToPostgres } from '@/lib/db/persistence'
 import { generateId } from '@/lib/db/utils'
-import { getConfiguredLLMProvider, type LLMProviderInfo } from '@/lib/llmConfig'
+import type { LLMProviderInfo } from '@/lib/llmConfig'
 import { generateText } from '@/lib/llm/provider'
+import { resolveLLMRuntime, resolveProviderInfoModel } from '@/lib/llm/runtime'
 import { LibraryCandidateExtractor } from '@/lib/services/libraryCandidateExtractor'
 import { FeatureContentRepository } from '@/lib/repositories/featureContentRepository'
 import { ProfileAnalysisRepository } from '@/lib/repositories/profileAnalysisRepository'
@@ -937,10 +938,9 @@ export class ProfileAnalysisService {
       throw new Error('Profile analysis run not found')
     }
 
-    const resolvedProvider = providerInfo || getConfiguredLLMProvider()
-    if (!resolvedProvider) {
-      throw new Error('No LLM provider configured for profile analysis')
-    }
+    const resolvedProvider = providerInfo
+      ? await resolveProviderInfoModel(providerInfo)
+      : await resolveLLMRuntime()
 
     let run: ProfileAnalysisRun = {
       ...existing,
@@ -984,6 +984,7 @@ export class ProfileAnalysisService {
       const questionLimit = getInterviewQuestionLimit(resolvedProvider)
 
       for (const stageConfig of INTERVIEW_STAGES) {
+        const stageCallStart = resolvedProvider.calls.length
         run = await this.saveRun({
           ...run,
           latestStage: stageConfig.stage,
@@ -992,7 +993,9 @@ export class ProfileAnalysisService {
 
         const stageTurns: ProfileInterviewTurn[] = []
         for (const question of stageConfig.questions.slice(0, questionLimit)) {
+          const turnCallStart = resolvedProvider.calls.length
           const answer = await this.askAgentInterviewQuestion(agent, question, interviewHistory, evidenceSignals, resolvedProvider)
+          const executed = resolvedProvider.calls[turnCallStart]?.executed
           const turn: ProfileInterviewTurn = {
             id: generateId('profile_turn'),
             runId: run.id,
@@ -1002,8 +1005,8 @@ export class ProfileAnalysisService {
             answer,
             createdAt: new Date().toISOString(),
             promptVersion: PROFILE_PROMPT_VERSION,
-            provider: resolvedProvider.provider,
-            model: resolvedProvider.model,
+            provider: executed?.provider,
+            model: executed?.model,
             evidenceRefs: this.selectEvidenceRefsForQuestion(question, evidenceSignals),
           }
           stageTurns.push(await this.saveInterviewTurn(agentId, turn))
@@ -1029,6 +1032,7 @@ export class ProfileAnalysisService {
           'completed',
           `Completed ${stageConfig.title.toLowerCase()} interview stage.`,
           {
+            executionCalls: resolvedProvider.calls.slice(stageCallStart),
             turnCount: stageTurns.length,
             summary: finding.summary,
             evidenceRefs: finding.evidenceRefs,
@@ -1057,6 +1061,7 @@ export class ProfileAnalysisService {
         minConfidence: 0.6,
       })
 
+      const synthesisStart = resolvedProvider.calls.length
       const synthesisResult = await this.synthesizeProfile(
         agent,
         evidenceSignals,
@@ -1077,6 +1082,7 @@ export class ProfileAnalysisService {
         interviewTurns,
         sourceRefs,
       })
+      const evaluationStart = resolvedProvider.calls.length
       let evaluation = validation.pass
         ? await this.evaluateProfile(agent, profile, evidenceSignals, stageFindings, resolvedProvider)
         : this.createBlockedEvaluation(validation)
@@ -1104,6 +1110,7 @@ export class ProfileAnalysisService {
           ? 'Synthesized an evidence-led profile candidate.'
           : 'Synthesis produced a profile candidate, but validation blocked it.',
         {
+          executionCalls: resolvedProvider.calls.slice(synthesisStart, evaluationStart),
           validation,
           evidenceCoverage,
           ...libraryContextMetadata(libraryContext),
@@ -1114,7 +1121,7 @@ export class ProfileAnalysisService {
         'evaluation',
         'completed',
         `Profile evaluation scored ${evaluation.overallScore}.`,
-        { evaluation, validation, evidenceCoverage }
+        { evaluation, validation, evidenceCoverage, executionCalls: resolvedProvider.calls.slice(evaluationStart) }
       )))
 
       if ((!validation.pass || !evaluation.pass) && !this.shouldSkipRepair(evidenceCoverage, validation, evidenceSignals, stageFindings)) {
@@ -1124,6 +1131,7 @@ export class ProfileAnalysisService {
           repairCount: 1,
           updatedAt: new Date().toISOString(),
         })
+        const repairStart = resolvedProvider.calls.length
         const repairedResult = await this.repairProfile(agent, profile, evaluation, stageFindings, evidenceSignals, resolvedProvider)
         profile = repairedResult.profile
         validation = this.validateProfileRun({
@@ -1142,6 +1150,7 @@ export class ProfileAnalysisService {
           validation.pass && evaluation.pass ? 'completed' : 'failed',
           `Ran one bounded repair pass. New overall score: ${evaluation.overallScore}.`,
           {
+            executionCalls: resolvedProvider.calls.slice(repairStart),
             evaluation,
             validation,
             evidenceCoverage,

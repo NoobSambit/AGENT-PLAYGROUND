@@ -1,10 +1,23 @@
-import type { LLMProviderInfo } from '@/lib/llmConfig'
+import { createHash, randomUUID } from 'node:crypto'
+import type { LLMProviderPreference } from '@/lib/llmConfig'
+import {
+  getLLMExecution,
+  LLMRuntimeError,
+  resolveLLMRuntime,
+  type LLMExecutionReceipt,
+  type LLMRequestRuntime,
+} from '@/lib/llm/runtime'
+import { getPersistenceMode, readsFromPostgres } from '@/lib/db/persistence'
+import { MessageRepository } from '@/lib/repositories/messageRepository'
+import { isUsableChatMessage } from './chatHistory'
 import { type LLMConfig } from '@/lib/langchain/baseChain'
 import { AgentChain, type AgentResponse } from '@/lib/langchain/agentChain'
 import {
   AgentRecord,
   AgentStats,
   MessageRecord,
+  type ChatPromptState,
+  type ChatTurnStage,
   type CreateMessageData,
 } from '@/types/database'
 import { AgentService } from './agentService'
@@ -41,7 +54,31 @@ const QUESTION_PREFIXES = new Set([
   'can', 'could', 'should', 'would', 'do', 'does', 'did', 'is', 'are', 'will', 'may', 'might',
 ])
 
-const FALLBACK_REPLY = 'I apologize, but I ran into a response error. Please try again in a moment.'
+const TURN_LEASE_MS = 5 * 60_000
+const legacyLocks = new Map<string, Promise<void>>()
+
+function messageIdForTurn(agentId: string, turnId: string, role: 'user' | 'agent'): string {
+  const hash = createHash('sha256').update(JSON.stringify([agentId, turnId, role])).digest('hex')
+  return `message_${hash.slice(0, 32)}`
+}
+
+async function withChatLock<T>(agentId: string, operation: () => Promise<T>): Promise<T> {
+  if (readsFromPostgres(getPersistenceMode())) return MessageRepository.withChatLock(agentId, operation)
+
+  // The Firestore migration paths retain their primary store and use a local
+  // guard until all accepted effects can share a canonical transaction.
+  const previous = legacyLocks.get(agentId)
+  let release!: () => void
+  const ready = new Promise<void>((resolve) => { release = resolve })
+  legacyLocks.set(agentId, ready)
+  if (previous) await previous
+  try {
+    return await operation()
+  } finally {
+    release()
+    if (legacyLocks.get(agentId) === ready) legacyLocks.delete(agentId)
+  }
+}
 
 function extractTopicsFromText(text: string): string[] {
   const cleaned = text
@@ -74,13 +111,14 @@ function normalizeStats(stats?: AgentStats): AgentStats {
 
 export interface ChatTurnParams {
   agentId: string
+  turnId: string
   prompt: string
-  conversationHistory?: Array<{ role: 'user' | 'assistant'; content: string }>
-  providerInfo?: LLMProviderInfo | null
-  llmConfig?: LLMConfig
+  preference: LLMProviderPreference
 }
 
-export interface ChatTurnResult {
+interface ChatTurnSuccess {
+  success: true
+  turnId: string
   userMessage: MessageRecord
   agentMessage: MessageRecord
   agent: AgentRecord | null
@@ -95,87 +133,288 @@ export interface ChatTurnResult {
   response: AgentResponse
 }
 
+interface ChatTurnFailure {
+  success: false
+  turnId: string
+  status: number
+  stage: ChatTurnStage
+  code: string
+  error: string
+  retryable: boolean
+  repairCount: number
+  userMessage?: MessageRecord
+  execution?: LLMExecutionReceipt
+}
+
+type ChatTurnResult = ChatTurnSuccess | ChatTurnFailure
+type NewFailure = Omit<ChatTurnFailure, 'success' | 'turnId' | 'userMessage' | 'retryable' | 'repairCount'> & {
+  retryable?: boolean
+  repairCount?: number
+}
+
+function rejected(turnId: string, failure: NewFailure, userMessage?: MessageRecord): ChatTurnFailure {
+  return { success: false, turnId, retryable: true, repairCount: 0, ...failure, userMessage }
+}
+
+function inProgress(turnId: string, userMessage?: MessageRecord): ChatTurnFailure {
+  return rejected(turnId, {
+    stage: 'commit',
+    status: 409,
+    code: 'CHAT_TURN_IN_PROGRESS',
+    error: 'This turn is still running. Check its status and retry if needed.',
+  }, userMessage)
+}
+
 export class ChatTurnService {
-  async runTurn({
-    agentId,
-    prompt,
-    conversationHistory = [],
-    providerInfo,
-    llmConfig,
-  }: ChatTurnParams): Promise<ChatTurnResult> {
-    const agent = await AgentService.getAgentById(agentId)
-    if (!agent) {
-      throw new Error(`Agent ${agentId} not found`)
+  async runTurn({ agentId, turnId, prompt, preference }: ChatTurnParams): Promise<ChatTurnResult> {
+    const userId = messageIdForTurn(agentId, turnId, 'user')
+    const assistantId = messageIdForTurn(agentId, turnId, 'agent')
+    const attemptId = randomUUID()
+    const reservation = await withChatLock(agentId, async () => {
+      const saved = await MessageService.getMessageById(userId)
+      if (saved && (saved.content !== prompt || saved.agentId !== agentId || saved.type !== 'user')) {
+        return rejected(turnId, {
+          stage: 'preflight',
+          status: 409,
+          code: 'CHAT_TURN_CONFLICT',
+          error: 'This turn key already belongs to another prompt. Start a new turn for different text.',
+          retryable: false,
+        })
+      }
+      if (saved?.metadata?.chatTurn?.status === 'completed') {
+        const assistant = await MessageService.getMessageById(assistantId)
+        if (assistant) return this.readAcceptedTurn(agentId, turnId, saved, assistant)
+        return rejected(turnId, {
+          stage: 'commit',
+          status: 409,
+          code: 'CHAT_TURN_UNAVAILABLE',
+          error: 'The completed reply is no longer available.',
+          retryable: false,
+        }, saved)
+      }
+      const state = saved?.metadata?.chatTurn
+      if (state?.status === 'pending' && Date.parse(state.leaseExpiresAt ?? '') > Date.now()) {
+        return inProgress(turnId, saved ?? undefined)
+      }
+      const agent = await AgentService.getAgentById(agentId)
+      if (!agent) {
+        return rejected(turnId, {
+          stage: 'preflight', status: 404, code: 'CHAT_AGENT_NOT_FOUND', error: 'Agent not found.', retryable: false,
+        })
+      }
+      const pending: ChatPromptState = {
+        id: turnId,
+        status: 'pending',
+        attemptId,
+        leaseExpiresAt: new Date(Date.now() + TURN_LEASE_MS).toISOString(),
+      }
+      const userMessage = saved
+        ? await this.updatePrompt(saved, pending)
+        : await this.createMessage({ agentId, content: prompt, type: 'user', metadata: { chatTurn: pending } }, userId)
+      return { agent, userMessage }
+    })
+
+    if ('success' in reservation) return reservation
+    const { agent, userMessage } = reservation
+    const fail = (failure: NewFailure) => this.failPrompt(agentId, userMessage, attemptId, failure)
+    let providerInfo: LLMRequestRuntime
+    try {
+      providerInfo = await resolveLLMRuntime(preference)
+    } catch (error) {
+      if (error instanceof LLMRuntimeError) {
+        return fail({ stage: 'preflight', status: error.status, code: error.code, error: error.message, execution: error.execution })
+      }
+      return fail({ stage: 'preflight', status: 503, code: 'CHAT_PREFLIGHT_FAILED', error: 'Model selection could not be checked. Retry the turn.' })
     }
 
-    const userMessage = await this.createMessage({
-      agentId,
-      content: prompt,
-      type: 'user',
-    })
-
-    const appraisal = emotionalService.appraiseConversationTurn({
-      agent,
-      userMessage: prompt,
-      recentMessages: conversationHistory,
-      linkedMessageId: userMessage.id,
-    })
-
-    let response: AgentResponse
-    const activeDreamImpression = dreamService.getActiveImpression(agent)
+    const llmConfig: LLMConfig = {
+      provider: providerInfo.provider,
+      model: providerInfo.model,
+      runtime: providerInfo,
+      finalAnswer: true,
+      timeoutMs: 45_000,
+    }
+    let conversationHistory: Array<{ role: 'user' | 'assistant'; content: string }>
     let libraryContext: LibraryConsumerContext | undefined
+    let response: AgentResponse
+    const agentChain = AgentChain.getInstance(agentId)
+    try {
+      const previous = await MessageService.getRecentMessagesByAgentId(agentId, 30)
+      conversationHistory = previous
+        .filter((message) => message.id !== userId && isUsableChatMessage(message))
+        .slice(0, 10)
+        .reverse()
+        .map((message) => ({ role: message.type === 'user' ? 'user' : 'assistant', content: message.content }))
 
-    if (shouldRequestLibraryContextForChat(prompt)) {
-      libraryContext = await requestLibraryConsumerContext({
-        agentId,
-        consumerFeature: 'chat',
-        query: [
-          prompt,
-          conversationHistory.slice(-3).map((entry) => entry.content).join(' '),
-        ].filter(Boolean).join('\n'),
-        limit: 2,
-        maxChars: 700,
-        minConfidence: 0.6,
+      const appraisal = emotionalService.appraiseConversationTurn({
+        agent, userMessage: prompt, recentMessages: conversationHistory, linkedMessageId: userId,
+      })
+      if (shouldRequestLibraryContextForChat(prompt)) {
+        libraryContext = await requestLibraryConsumerContext({
+          agentId,
+          consumerFeature: 'chat',
+          query: [prompt, conversationHistory.slice(-3).map((entry) => entry.content).join(' ')].filter(Boolean).join('\n'),
+          limit: 2,
+          maxChars: 700,
+          minConfidence: 0.6,
+        })
+      }
+      response = await agentChain.generateResponse(prompt, conversationHistory, llmConfig, {
+        emotionalProfile: agent.emotionalProfile,
+        emotionalState: appraisal.emotionalState,
+        libraryContext: libraryContext?.promptBlock,
+      })
+    } catch {
+      return fail({
+        stage: 'generation', status: 502, code: 'CHAT_GENERATION_FAILED',
+        error: 'The model could not complete this turn. Retry the prompt.',
+        execution: getLLMExecution(providerInfo, null),
+      })
+    }
+
+    if (response.failure || response.toolsUsed?.includes('fallback')) {
+      return fail({
+        stage: 'generation',
+        status: response.failure?.status ?? 502,
+        code: response.failure?.code ?? 'CHAT_GENERATION_FAILED',
+        error: response.failure?.message ?? 'The model could not complete this turn. Retry the prompt.',
+        execution: getLLMExecution(providerInfo, null),
+      })
+    }
+
+    let qualityGate
+    try {
+      qualityGate = await applyChatTurnQualityGate({
+        prompt,
+        response: response.response,
+        execution: response.execution,
+        finality: response.finality,
+        sourcePrompt: response.sourcePrompt,
+        llmConfig,
+        conversationHistory,
+      })
+    } catch {
+      return fail({
+        stage: 'validation', status: 502, code: 'CHAT_VALIDATOR_ERROR',
+        error: 'The final answer could not be validated. Retry the prompt.',
+        execution: getLLMExecution(providerInfo, null),
+      })
+    }
+    if (!qualityGate.accepted) {
+      return fail({
+        stage: qualityGate.repairCount ? 'repair' : 'validation',
+        status: 502,
+        code: qualityGate.failureCode ?? 'CHAT_OUTPUT_BLOCKED',
+        error: 'The model did not produce a complete final answer. Retry the prompt.',
+        repairCount: qualityGate.repairCount,
+        execution: getLLMExecution(providerInfo, null),
       })
     }
 
     try {
-      response = await AgentChain.getInstance(agentId).generateResponse(
-        prompt,
-        conversationHistory,
-        llmConfig,
-        {
-          emotionalProfile: agent.emotionalProfile,
-          emotionalState: appraisal.emotionalState,
-          libraryContext: libraryContext?.promptBlock,
+      return await withChatLock(agentId, async () => {
+        const current = await MessageService.getMessageById(userId)
+        if (current?.metadata?.chatTurn?.attemptId !== attemptId) return inProgress(turnId, current ?? undefined)
+        const currentAgent = await AgentService.getAgentById(agentId)
+        if (!currentAgent) throw new Error('Chat agent disappeared before acceptance')
+        const accepted: AgentResponse = {
+          ...response,
+          response: qualityGate.finalResponse,
+          execution: qualityGate.execution,
+          finality: qualityGate.finality,
+          qualityGate,
+          personalityAnalyses: await agentChain.analyzeAcceptedResponse(prompt, qualityGate.finalResponse),
         }
-      )
-    } catch (error) {
-      console.error('Chat turn response generation failed:', error)
-      response = {
-        response: FALLBACK_REPLY,
-        reasoning: 'Fallback response used after generation error',
-      }
+        return this.commitAcceptedTurn({
+          agent: currentAgent, assistantId, turnId, prompt, userMessage: current,
+          response: accepted, conversationHistory, libraryContext, providerInfo,
+        })
+      })
+    } catch {
+      return fail({
+        stage: 'commit', status: 503, code: 'CHAT_COMMIT_FAILED',
+        error: 'The accepted turn could not be saved. Retry the prompt.',
+        execution: getLLMExecution(providerInfo, null),
+      })
     }
+  }
 
-    const qualityGate = await applyChatTurnQualityGate({
-      prompt,
-      response: response.response,
-      llmConfig,
-      conversationHistory,
-    }).catch((error) => {
-      console.error('Chat turn quality gate failed:', error)
-      return null
+  private async failPrompt(
+    agentId: string,
+    userMessage: MessageRecord,
+    attemptId: string,
+    failure: NewFailure,
+  ): Promise<ChatTurnFailure> {
+    const turnId = userMessage.metadata!.chatTurn!.id
+    return withChatLock(agentId, async () => {
+      const current = await MessageService.getMessageById(userMessage.id)
+      if (current?.metadata?.chatTurn?.attemptId !== attemptId) return inProgress(turnId, current ?? undefined)
+      const result = rejected(turnId, failure)
+      const saved = await this.updatePrompt(current, {
+        id: turnId,
+        status: 'failed',
+        stage: result.stage,
+        code: result.code,
+        error: result.error,
+        retryable: result.retryable,
+        repairCount: result.repairCount,
+        execution: result.execution,
+      })
+      return { ...result, userMessage: saved }
     })
+  }
 
-    if (qualityGate) {
-      response = {
-        ...response,
-        response: qualityGate.finalResponse,
-        qualityGate,
-      }
+  private async updatePrompt(message: MessageRecord, chatTurn: ChatPromptState): Promise<MessageRecord> {
+    const metadata = { ...message.metadata, chatTurn }
+    if (!await MessageService.updateMessage(message.id, { metadata })) {
+      throw new Error('Chat prompt status could not be saved')
     }
+    return { ...message, metadata }
+  }
 
+  private async readAcceptedTurn(
+    agentId: string, turnId: string, userMessage: MessageRecord, agentMessage: MessageRecord,
+  ): Promise<ChatTurnSuccess> {
+    const agent = await AgentService.getAgentById(agentId)
+    const metadata = agentMessage.metadata
+    const outcome = metadata?.chatTurnOutcome
+    return {
+      success: true, turnId, userMessage, agentMessage, agent,
+      changedDomains: outcome?.changedDomains ?? ['chat'],
+      staleDomains: outcome?.staleDomains ?? [],
+      response: {
+        response: agentMessage.content,
+        reasoning: metadata?.reasoning,
+        toolsUsed: metadata?.toolsUsed,
+        memoryUsed: metadata?.memoryUsed,
+      },
+      emotionSummary: outcome?.emotionSummary ?? {
+        summary: typeof metadata?.emotionSummary === 'string' ? metadata.emotionSummary : '',
+        status: agent?.emotionalState?.status ?? 'dormant',
+        dominantEmotion: agent?.emotionalState?.dominantEmotion ?? null,
+        eventCount: metadata?.emotionEvents?.length ?? 0,
+      },
+    }
+  }
+
+  private async commitAcceptedTurn({
+    agent, assistantId, turnId, prompt, userMessage, response, conversationHistory, providerInfo, libraryContext,
+  }: {
+    agent: AgentRecord
+    assistantId: string
+    turnId: string
+    prompt: string
+    userMessage: MessageRecord
+    response: AgentResponse
+    conversationHistory: Array<{ role: 'user' | 'assistant'; content: string }>
+    providerInfo: LLMRequestRuntime
+    libraryContext?: LibraryConsumerContext
+  }): Promise<ChatTurnSuccess> {
+    const agentId = agent.id
+    const activeDreamImpression = dreamService.getActiveImpression(agent)
+    const appraisal = emotionalService.appraiseConversationTurn({
+      agent, userMessage: prompt, recentMessages: conversationHistory, linkedMessageId: userMessage.id,
+    })
     const finalizedEmotion = await emotionalService.finalizeConversationTurn({
       agent,
       userMessage: prompt,
@@ -183,10 +422,11 @@ export class ChatTurnService {
       provisionalState: appraisal.emotionalState,
       emotionalHistory: appraisal.emotionalHistory,
       providerInfo,
-      linkedMessageId: userMessage.id,
+      linkedMessageId: assistantId,
       shouldReflect: appraisal.shouldReflect,
     })
 
+    const execution = getLLMExecution(providerInfo, response.execution?.executed ?? null)
     let agentMessage = await this.createMessage({
       agentId,
       content: response.response,
@@ -196,8 +436,10 @@ export class ChatTurnService {
         reasoning: response.reasoning,
         toolsUsed: response.toolsUsed,
         memoryUsed: response.memoryUsed,
-        model: llmConfig?.model || providerInfo?.model,
-        provider: llmConfig?.provider || providerInfo?.provider,
+        model: execution?.executed?.model,
+        provider: execution?.executed?.provider,
+        execution,
+        chatTurn: { id: turnId, status: 'completed' },
         ...libraryContextMetadata(libraryContext),
         responseQuality: response.qualityGate ? {
           promptVersion: response.qualityGate.promptVersion,
@@ -207,7 +449,7 @@ export class ChatTurnService {
           warnings: response.qualityGate.warnings,
           styleSignals: response.qualityGate.styleSignals,
           validation: response.qualityGate.validation,
-          rawModelOutput: response.qualityGate.rawModelOutput,
+          finality: response.qualityGate.finality,
         } : undefined,
         emotionSummary: emotionalService.getEmotionalSummary(
           finalizedEmotion.emotionalState,
@@ -227,7 +469,7 @@ export class ChatTurnService {
           },
         } : {}),
       },
-    })
+    }, assistantId)
 
     if (libraryContext?.promptBlock) {
       libraryContext = await recordLibraryConsumerUsage({
@@ -264,6 +506,7 @@ export class ChatTurnService {
       },
     })
 
+    if (!createdMemory) throw new Error('Accepted conversation episode could not be saved')
     const semanticMemories = await this.persistSemanticMemories({
       agentId,
       prompt,
@@ -300,14 +543,14 @@ export class ChatTurnService {
       agent,
       prompt,
       response.response,
-      finalizedEmotion.events.length
+      appraisal.events.length + finalizedEmotion.events.length
     )
     const nextInteractionCount = (agent.totalInteractions || 0) + 1
     const personalityUpdate = response.personalityAnalyses?.length
       ? PersonalityService.preparePersonalityUpdate(agent, response.personalityAnalyses)
       : null
 
-    await AgentService.updateAgent(agentId, {
+    const updated = await AgentService.updateAgent(agentId, {
       emotionalProfile: agent.emotionalProfile,
       emotionalState: finalizedEmotion.emotionalState,
       emotionalHistory: finalizedEmotion.emotionalHistory,
@@ -315,6 +558,8 @@ export class ChatTurnService {
       dynamicTraits: personalityUpdate?.traitUpdates,
       totalInteractions: personalityUpdate?.interactionCount ?? nextInteractionCount,
     })
+
+    if (!updated) throw new Error('Accepted agent state could not be saved')
 
     if (personalityUpdate) {
       await PersonalityEventService.createEvent({
@@ -332,21 +577,16 @@ export class ChatTurnService {
       })
     }
 
-    let learningResult = null
-    try {
-      learningResult = await LearningService.processChatTurn({
-        agentId,
-        prompt,
-        response: response.response,
-        userMessage,
-        agentMessage,
-        toolsUsed: response.toolsUsed,
-        memoryUsed: response.memoryUsed,
-        emotionalContext: finalizedEmotion.emotionalState.dominantEmotion || 'trust',
-      })
-    } catch (error) {
-      console.error('Learning side effects failed:', error)
-    }
+    const learningResult = await LearningService.processChatTurn({
+      agentId,
+      prompt,
+      response: response.response,
+      userMessage,
+      agentMessage,
+      toolsUsed: response.toolsUsed,
+      memoryUsed: response.memoryUsed,
+      emotionalContext: finalizedEmotion.emotionalState.dominantEmotion || 'trust',
+    })
 
     const updatedAgent = await AgentService.getAgentById(agentId)
     const changedDomains = [
@@ -361,6 +601,15 @@ export class ChatTurnService {
       ...(createdMemory || createdFactMemories > 0 || semanticMemories.length > 0 ? ['memory', 'timeline'] : []),
       ...(personalityUpdate ? ['profile_analysis'] : []),
     ]
+    const emotionSummary = {
+      summary: emotionalService.getEmotionalSummary(
+        finalizedEmotion.emotionalState,
+        updatedAgent?.emotionalProfile || agent.emotionalProfile
+      ),
+      status: finalizedEmotion.emotionalState.status,
+      dominantEmotion: finalizedEmotion.emotionalState.dominantEmotion,
+      eventCount: appraisal.events.length + finalizedEmotion.events.length,
+    }
 
     agentMessage = {
       ...agentMessage,
@@ -371,31 +620,29 @@ export class ChatTurnService {
           changedDomains,
           staleDomains,
           completedAt: new Date().toISOString(),
+          emotionSummary,
         },
       },
     }
-    await MessageService.updateMessage(agentMessage.id, { metadata: agentMessage.metadata })
+    if (!await MessageService.updateMessage(agentMessage.id, { metadata: agentMessage.metadata })) {
+      throw new Error('Accepted turn metadata could not be saved')
+    }
+    const completedPrompt = await this.updatePrompt(userMessage, { id: turnId, status: 'completed' })
 
     return {
-      userMessage,
+      success: true,
+      turnId,
+      userMessage: completedPrompt,
       agentMessage,
       agent: updatedAgent,
       changedDomains,
       staleDomains,
-      emotionSummary: {
-        summary: emotionalService.getEmotionalSummary(
-          finalizedEmotion.emotionalState,
-          updatedAgent?.emotionalProfile || agent.emotionalProfile
-        ),
-        status: finalizedEmotion.emotionalState.status,
-        dominantEmotion: finalizedEmotion.emotionalState.dominantEmotion,
-        eventCount: finalizedEmotion.events.length,
-      },
+      emotionSummary,
       response,
     }
   }
 
-  private async createMessage(messageData: CreateMessageData): Promise<MessageRecord> {
+  private async createMessage(messageData: CreateMessageData, id: string): Promise<MessageRecord> {
     const metadata = {
       ...messageData.metadata,
       format: messageData.type === 'agent' || messageData.type === 'system'
@@ -406,13 +653,8 @@ export class ChatTurnService {
         : undefined,
     }
 
-    const message = await MessageService.createMessage({
-      ...messageData,
-      metadata,
-    })
-    if (!message) {
-      throw new Error(`Failed to create ${messageData.type} message`)
-    }
+    const message = await MessageService.createMessage({ ...messageData, metadata }, id)
+    if (!message) throw new Error(`Failed to create ${messageData.type} message`)
     return message
   }
 

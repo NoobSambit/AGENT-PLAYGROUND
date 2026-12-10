@@ -17,6 +17,14 @@
 - `POST /api/memory`
 - `GET /api/agents/[id]/memory-graph`
 
+## Model selection and execution
+
+- `GET /api/llm` returns the active provider and model, provider availability, and model lists. The Ollama list comes from its current installed tags.
+- Send `x-llm-provider` and `x-llm-model` together to override the saved browser selection. A provider-only preference resolves to the configured model, or the first installed Ollama tag when the configured default is absent.
+- Generation responses include `execution` with the requested and resolved identities, the confirmed execution identity when available, and the individual provider attempts. Chat also stores it in the assistant message metadata. Structured workspaces attach call receipts to their model-backed pipeline events.
+- An unavailable explicit tag returns `409 OLLAMA_MODEL_UNAVAILABLE`. An empty inventory returns `503 OLLAMA_NO_MODELS` and an unreachable Ollama returns `503 OLLAMA_UNREACHABLE`. Chat preserves the prompt for retry and runs these checks before any assistant contributions. Structured generation runs the checks before starting its pipeline.
+- The compatibility `POST /api/llm` includes the receipt in the JSON response or terminal SSE event. A failed invocation has a null executed identity.
+
 ## Agent Feature Routes
 
 - `GET|POST /api/agents/[id]/creative`
@@ -89,7 +97,8 @@ Legacy simulation compatibility routes still exist:
 - Counters and derived stats are updated server-side; clients should not compute them optimistically as source of truth.
 - Output-quality rollout is additive: when a row predates the new contract, detail routes should return `qualityStatus: legacy_unvalidated` and artifact-like rows should expose `normalizationStatus: legacy_unvalidated` until they are regenerated or backfilled.
 - `POST /api/agents/[id]/chat` now returns `changedDomains` and `staleDomains` so tabs can refresh selectively.
-- `POST /api/agents/[id]/chat` quality behavior is now bounded by a pre-persist response gate. The saved assistant message may carry repair metadata in `metadata.outputQuality`, but the route response remains backward-compatible.
+- `POST /api/agents/[id]/chat` accepts `prompt` and an optional stable `turnId` or `Idempotency-Key` header. Reuse the key with the same prompt on retry. A completed key returns its original message IDs and execution receipt. An active attempt returns `409 CHAT_TURN_IN_PROGRESS`.
+- Chat requires a completed final answer that passes validation, with up to one repair. A rejected turn returns `success: false`, `turnId`, `stage`, `code`, `retryable`, and the saved user message when available. The user message's `metadata.chatTurn` carries the status across reloads.
 - `GET /api/agents/[id]/memories` now returns both `memories` and an optional `graph` summary so the UI can inspect top concepts, link counts, and concept clusters.
 - `GET /api/agents/[id]/memories` can return semantic memory types such as `preference`, `project`, `relationship`, `identity`, `operating_constraint`, `artifact_summary`, and `tension_snapshot` in addition to raw conversation episodes and facts.
 - `POST /api/agents/[id]/memories/recall` now distinguishes `semantic` hits from `episode` hits, includes graph concept matches when available, and returns reasons that call out canonical semantic matches explicitly.

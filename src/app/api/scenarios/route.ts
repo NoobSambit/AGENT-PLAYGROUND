@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server'
-import { getProviderInfoForRequest } from '@/lib/llm/requestPreference'
+import { getProviderInfoForRequest, llmRuntimeErrorResponse } from '@/lib/llm/requestPreference'
+import { getLLMExecution } from '@/lib/llm/runtime'
 import { ScenarioService } from '@/lib/services/scenarioService'
 import type { ScenarioIntervention, ScenarioBranchPointKind } from '@/types/database'
 
@@ -50,7 +51,7 @@ export async function POST(request: NextRequest) {
       )
     }
 
-    const providerInfo = getProviderInfoForRequest(request)
+    const providerInfo = await getProviderInfoForRequest(request)
     const scenarioRun = await ScenarioService.runScenario({
       agentId: body.agentId,
       branchPointId: body.branchPointId,
@@ -60,8 +61,10 @@ export async function POST(request: NextRequest) {
       providerInfo,
     })
 
-    return NextResponse.json({ scenarioRun })
+    return NextResponse.json({ scenarioRun, execution: getLLMExecution(providerInfo) })
   } catch (error) {
+    const runtimeError = llmRuntimeErrorResponse(error)
+    if (runtimeError) return runtimeError
     console.error('Scenario run error:', error)
     return NextResponse.json(
       { error: 'Failed to run scenario' },

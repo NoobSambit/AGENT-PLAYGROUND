@@ -9,7 +9,9 @@ import { ConflictRepository } from '@/lib/repositories/conflictRepository'
 import { RelationshipRepository } from '@/lib/repositories/relationshipRepository'
 import { SimulationRepository } from '@/lib/repositories/simulationRepository'
 import { AgentChain } from '@/lib/langchain/agentChain'
-import { getProviderInfoForRequest } from '@/lib/llm/requestPreference'
+import { FINAL_ANSWER_ERROR_MESSAGE, getFinalAnswerFailure } from '@/lib/llm/finality'
+import { executionFailure, getLLMExecution } from '@/lib/llm/runtime'
+import { getProviderInfoForRequest, llmRuntimeErrorResponse } from '@/lib/llm/requestPreference'
 import { AgentService } from '@/lib/services/agentService'
 import { KnowledgeService } from '@/lib/services/knowledgeService'
 import { collectiveIntelligenceService } from '@/lib/services/collectiveIntelligenceService'
@@ -402,14 +404,7 @@ async function saveSimulation(record: SimulationRecord): Promise<SimulationRecor
 export async function POST(request: NextRequest) {
   try {
     const body: MultiAgentRequest = await request.json()
-    const providerInfo = getProviderInfoForRequest(request)
-
-    if (!providerInfo) {
-      return NextResponse.json(
-        { error: 'LLM provider not configured' },
-        { status: 500 }
-      )
-    }
+    const providerInfo = await getProviderInfoForRequest(request)
 
     if (!body.agents || body.agents.length < 2) {
       return NextResponse.json(
@@ -484,6 +479,7 @@ export async function POST(request: NextRequest) {
           currentAgentId: agent.id,
         })
 
+        const callStart = providerInfo.calls.length
         const response = await AgentChain.getInstance(agent.id).generateResponse(
           buildRoundPrompt({
             initialPrompt,
@@ -499,8 +495,13 @@ export async function POST(request: NextRequest) {
           {
             provider: providerInfo.provider,
             model: providerInfo.model,
+            runtime: providerInfo,
+            finalAnswer: true,
           }
         )
+        if (response.failure) throw response.failure
+        const finalityFailure = getFinalAnswerFailure(response.response, response.finality)
+        if (finalityFailure) throw executionFailure(providerInfo, finalityFailure, FINAL_ANSWER_ERROR_MESSAGE)
 
         const message: SimulationMessage = {
           id: generateId('msg'),
@@ -510,8 +511,12 @@ export async function POST(request: NextRequest) {
           timestamp: new Date().toISOString(),
           round: currentRound,
           metadata: stripUndefinedFields({
-            provider: providerInfo.provider,
-            model: providerInfo.model,
+            provider: response.execution?.executed?.provider,
+            model: response.execution?.executed?.model,
+            execution: getLLMExecution({
+              ...providerInfo,
+              calls: providerInfo.calls.slice(callStart),
+            }, response.execution?.executed ?? null),
             toolsUsed: response.toolsUsed || [],
             reasoning: response.reasoning || undefined,
             memoryUsed: response.memoryUsed || 0,
@@ -667,6 +672,8 @@ export async function POST(request: NextRequest) {
 
     return NextResponse.json(simulationResponse)
   } catch (error) {
+    const runtimeError = llmRuntimeErrorResponse(error)
+    if (runtimeError) return runtimeError
     console.error('Multi-agent simulation error:', error)
     return NextResponse.json(
       { error: 'Failed to run multi-agent simulation' },

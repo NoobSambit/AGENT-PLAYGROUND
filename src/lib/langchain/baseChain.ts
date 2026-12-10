@@ -7,19 +7,98 @@ import { LinguisticProfile, EmotionalProfile, EmotionalState } from '@/types/dat
 import { PersonalityService } from '@/lib/services/personalityService'
 import { emotionalService } from '@/lib/services/emotionalService'
 import {
-  getConfiguredLLMProvider,
-  getGeminiModel,
   getGroqModel,
   getOllamaBaseUrl,
-  getOllamaModel,
   type LLMProvider,
+  type LLMProviderInfo,
 } from '@/lib/llmConfig'
+import {
+  executionFailure,
+  recordLLMCall,
+  resolveLLMRuntime,
+  type LLMCallReceipt,
+  type LLMRequestRuntime,
+} from '@/lib/llm/runtime'
+import { generateText, type LLMMessage } from '@/lib/llm/provider'
+import { FINAL_ANSWER_INSTRUCTION, readLLMFinality, type LLMFinality } from '@/lib/llm/finality'
 
 export interface LLMConfig {
   temperature?: number
   maxTokens?: number
   model?: string
   provider?: LLMProvider
+  runtime?: LLMRequestRuntime
+  finalAnswer?: boolean
+  timeoutMs?: number
+  onInvocation?: (receipt: LLMCallReceipt, finality?: LLMFinality) => void
+}
+
+function messageText(content: BaseMessage['content']): string {
+  return typeof content === 'string'
+    ? content
+    : content.map(part => part.type === 'text' ? part.text : '').join('')
+}
+
+function reportedModel(metadata: BaseMessage['response_metadata']): string | undefined {
+  const model: unknown = metadata?.model ?? metadata?.model_name ?? metadata?.modelVersion
+  return typeof model === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9_.:/@-]{0,255}$/.test(model)
+    ? model
+    : undefined
+}
+
+function shouldFallbackToGroq(provider: LLMProvider, error: unknown): boolean {
+  if (provider !== 'gemini' || !process.env.GROQ_API_KEY) return false
+
+  const { status, code, message = '' } = (error ?? {}) as { status?: number; code?: string; message?: string }
+  return status === 429 || code === '429' || /429|quota|rate limit|too many requests/i.test(message)
+}
+
+class FinalAnswerGemini extends ChatGoogleGenerativeAI {
+  constructor(
+    fields: ConstructorParameters<typeof ChatGoogleGenerativeAI>[0],
+    private readonly signal?: AbortSignal,
+  ) {
+    super(fields)
+  }
+
+  override async completionWithRetry(...[request, options]: Parameters<ChatGoogleGenerativeAI['completionWithRetry']>) {
+    const result = await super.completionWithRetry(request, { ...options, signal: this.signal ?? options?.signal })
+    for (const candidate of result.response.candidates ?? []) {
+      if ('modelVersion' in result.response) {
+        Object.assign(candidate, { modelVersion: result.response.modelVersion })
+      }
+      const parts = candidate.content?.parts
+      if (!parts?.length) continue
+      const finalParts = parts.filter(part => !('thought' in part && part.thought === true))
+      candidate.content.parts = finalParts
+      if (finalParts.length === 0) Object.assign(candidate, { reasoningOnly: true })
+    }
+    return result
+  }
+}
+
+interface ModelOutput {
+  content: string
+  model?: string
+  finality: LLMFinality
+}
+
+function prepareFinalAnswer(messages: BaseMessage[]): BaseMessage[] {
+  const [first, ...rest] = messages
+  if (first instanceof SystemMessage) {
+    return [new SystemMessage(`${messageText(first.content)}\n\n${FINAL_ANSWER_INSTRUCTION}`), ...rest]
+  }
+  return [new SystemMessage(FINAL_ANSWER_INSTRUCTION), ...messages]
+}
+
+function readMessageFinality(provider: LLMProvider, message: BaseMessage): LLMFinality {
+  const metadata = message.response_metadata
+  const finality = readLLMFinality(provider, metadata)
+  if (metadata?.reasoningOnly === true) finality.reasoningOnly = true
+  if ('tool_calls' in message && Array.isArray(message.tool_calls) && message.tool_calls.length) {
+    return { ...finality, status: 'incomplete', finishReason: 'tool_calls' }
+  }
+  return finality
 }
 
 // Phase 1 context for enhanced prompts
@@ -31,12 +110,6 @@ export interface Phase1Context {
 
 export class BaseChain {
   private static instance: BaseChain | null = null
-  private llm: BaseChatModel | null = null
-  private provider: LLMProvider | null = null
-  private config: LLMConfig = {
-    temperature: 0.7,
-    maxTokens: 1000
-  }
 
   private constructor() {}
 
@@ -47,203 +120,148 @@ export class BaseChain {
     return BaseChain.instance
   }
 
-  initializeLLM(config?: LLMConfig): BaseChatModel {
-    if (this.llm && !config) {
-      return this.llm
-    }
-
-    if (config) {
-      this.config = { ...this.config, ...config }
-    }
-
-    const provider = this.resolveProvider(config)
-    const model = this.resolveModel(provider, config)
-
+  private createLLM(
+    { provider, model }: LLMProviderInfo,
+    { temperature = 0.7, maxTokens = 1000, finalAnswer }: LLMConfig,
+    signal?: AbortSignal,
+  ): BaseChatModel {
     if (provider === 'gemini') {
-      if (!process.env.GOOGLE_AI_API_KEY) {
-        throw new Error('GOOGLE_AI_API_KEY not configured')
-      }
-      this.llm = new ChatGoogleGenerativeAI({
+      const fields = {
         apiKey: process.env.GOOGLE_AI_API_KEY,
         model,
-        temperature: this.config.temperature || 0.7,
-        maxOutputTokens: this.config.maxTokens || 1000,
-        streaming: true,
+        temperature,
+        maxOutputTokens: maxTokens,
+        streaming: !finalAnswer,
         maxRetries: 2,
-      })
-    } else if (provider === 'groq') {
-      if (!process.env.GROQ_API_KEY) {
-        throw new Error('GROQ_API_KEY not configured')
       }
-      this.llm = new ChatGroq({
+      return finalAnswer ? new FinalAnswerGemini(fields, signal) : new ChatGoogleGenerativeAI(fields)
+    }
+
+    if (provider === 'groq') {
+      return new ChatGroq({
         apiKey: process.env.GROQ_API_KEY,
         model,
-        temperature: this.config.temperature || 0.7,
-        maxTokens: this.config.maxTokens || 1000,
+        temperature,
+        maxTokens,
         streaming: true,
         maxRetries: 2,
       })
-    } else if (provider === 'ollama') {
-      this.llm = new ChatOllama({
-        baseUrl: getOllamaBaseUrl(),
-        model,
-        temperature: this.config.temperature || 0.7,
-        numPredict: this.config.maxTokens || 1000,
-      })
-    } else {
-      throw new Error('No LLM provider configured')
     }
 
-    this.provider = provider
-    this.config.model = model
-    return this.llm
-  }
-
-  getLLM(): BaseChatModel {
-    if (!this.llm) {
-      return this.initializeLLM()
-    }
-    return this.llm
+    return new ChatOllama({
+      baseUrl: getOllamaBaseUrl(),
+      model,
+      temperature,
+      numPredict: maxTokens,
+    })
   }
 
   async generateResponse(
     messages: BaseMessage[],
-    config?: LLMConfig
+    config: LLMConfig = {},
   ): Promise<string> {
-    try {
-      const llm = config ? this.initializeLLM(config) : this.getLLM()
-
-      const response = await llm.invoke(messages)
-
-      if (typeof response.content === 'string') {
-        return response.content
-      } else if (Array.isArray(response.content)) {
-        return response.content.map(part => part.type === 'text' ? part.text : '').join('')
-      }
-
-      return ''
-    } catch (error) {
-      if (this.shouldFallbackToGroq(error)) {
-        try {
-          const llm = this.initializeLLM({ provider: 'groq', model: getGroqModel() })
-          const response = await llm.invoke(messages)
-
-          if (typeof response.content === 'string') {
-            return response.content
-          } else if (Array.isArray(response.content)) {
-            return response.content.map(part => part.type === 'text' ? part.text : '').join('')
-          }
-
-          return ''
-        } catch (fallbackError) {
-          console.error('Error generating LLM response (Groq fallback):', fallbackError)
-        }
-      }
-
-      console.error('Error generating LLM response:', error)
-      throw new Error('Failed to generate LLM response')
+    const runtime = config.runtime ?? await resolveLLMRuntime(config)
+    const input = config.finalAnswer ? prepareFinalAnswer(messages) : messages
+    if (config.finalAnswer && runtime.provider === 'ollama') {
+      // ChatOllama can merge the reasoning field into content even with thinking disabled.
+      const rawMessages: LLMMessage[] = input.map(message => ({
+        role: message instanceof SystemMessage ? 'system' : message instanceof AIMessage ? 'assistant' : 'user',
+        content: messageText(message.content),
+      }))
+      const result = await generateText({
+        messages: rawMessages,
+        providerInfo: runtime,
+        temperature: config.temperature,
+        maxTokens: config.maxTokens,
+        timeoutMs: config.timeoutMs,
+        finalAnswer: true,
+      })
+      config.onInvocation?.(result.execution, result.finality)
+      return result.content
     }
+    const signal = config.timeoutMs ? AbortSignal.timeout(config.timeoutMs) : undefined
+    return this.invokeWithFallback(runtime, config, async (llm, provider) => {
+      const response = await llm.invoke(input, { signal })
+      return {
+        content: messageText(response.content),
+        model: reportedModel(response.response_metadata),
+        finality: readMessageFinality(provider, response),
+      }
+    }, undefined, signal)
   }
 
   async streamResponse(
     messages: BaseMessage[],
-    config?: LLMConfig,
+    config: LLMConfig = {},
     onToken?: (token: string) => void
   ): Promise<string> {
-    try {
-      const llm = config ? this.initializeLLM(config) : this.getLLM()
+    if (config.finalAnswer) return this.generateResponse(messages, config)
 
+    const runtime = config.runtime ?? await resolveLLMRuntime(config)
+    let deliveredToken = false
+    return this.invokeWithFallback(runtime, config, async (llm, provider) => {
       const response = await llm.stream(messages)
-      let fullResponse = ''
+      let content = ''
+      let model: string | undefined
+      let finality = readLLMFinality(provider)
 
       for await (const chunk of response) {
-        if (chunk.content) {
-          const token = typeof chunk.content === 'string' ? chunk.content : chunk.content.toString()
-          fullResponse += token
+        model = reportedModel(chunk.response_metadata) ?? model
+        const chunkFinality = readMessageFinality(provider, chunk)
+        if (chunkFinality.status !== 'missing') finality = chunkFinality
+        const token = messageText(chunk.content)
+        if (token) {
+          content += token
           if (onToken) {
+            deliveredToken = true
             onToken(token)
           }
         }
       }
 
-      return fullResponse
+      return { content, model, finality }
+    }, () => !deliveredToken)
+  }
+
+  private async invokeWithFallback(
+    runtime: LLMRequestRuntime,
+    config: LLMConfig,
+    invoke: (llm: BaseChatModel, provider: LLMProvider) => Promise<ModelOutput>,
+    canFallback = () => true,
+    signal?: AbortSignal,
+  ): Promise<string> {
+    let attempted: LLMProviderInfo = runtime
+    let result: Awaited<ReturnType<typeof invoke>>
+
+    try {
+      result = await invoke(this.createLLM(attempted, config, signal), attempted.provider)
     } catch (error) {
-      if (this.shouldFallbackToGroq(error)) {
-        try {
-          const llm = this.initializeLLM({ provider: 'groq', model: getGroqModel() })
-          const response = await llm.stream(messages)
-          let fullResponse = ''
-
-          for await (const chunk of response) {
-            if (chunk.content) {
-              const token = typeof chunk.content === 'string' ? chunk.content : chunk.content.toString()
-              fullResponse += token
-              if (onToken) {
-                onToken(token)
-              }
-            }
-          }
-
-          return fullResponse
-        } catch (fallbackError) {
-          console.error('Error streaming LLM response (Groq fallback):', fallbackError)
+      recordLLMCall(runtime, attempted, null)
+      if (signal?.aborted) throw executionFailure(runtime, 'LLM_INVOCATION_TIMEOUT', 'The model request timed out. Retry or choose another model.')
+      if (!canFallback() || !shouldFallbackToGroq(attempted.provider, error)) {
+        const message = error instanceof Error ? error.message : ''
+        if (attempted.provider === 'ollama' && /unable to load model|failed to load|error loading model|model.{0,100}not found/i.test(message)) {
+          throw executionFailure(runtime, 'OLLAMA_MODEL_LOAD_FAILED', 'Ollama could not load the selected model. Check the Ollama model and retry or choose another installed model.')
         }
+        throw executionFailure(runtime, 'LLM_INVOCATION_FAILED', 'The model request failed. Retry or choose another model.')
       }
 
-      console.error('Error streaming LLM response:', error)
-      throw new Error('Failed to stream LLM response')
-    }
-  }
-
-  private resolveProvider(config?: LLMConfig): LLMProvider {
-    if (config?.provider) {
-      return config.provider
-    }
-
-    const providerInfo = getConfiguredLLMProvider()
-    if (providerInfo) {
-      return providerInfo.provider
+      attempted = { provider: 'groq', model: getGroqModel() }
+      try {
+        result = await invoke(this.createLLM(attempted, config, signal), attempted.provider)
+      } catch {
+        recordLLMCall(runtime, attempted, null)
+        if (signal?.aborted) throw executionFailure(runtime, 'LLM_INVOCATION_TIMEOUT', 'The model request timed out. Retry or choose another model.')
+        throw executionFailure(runtime, 'LLM_INVOCATION_FAILED', 'The model request failed. Retry or choose another model.')
+      }
     }
 
-    throw new Error('No LLM provider configured (GOOGLE_AI_API_KEY, GROQ_API_KEY, or LLM_PROVIDER=ollama)')
-  }
-
-  private resolveModel(provider: LLMProvider, config?: LLMConfig): string {
-    if (provider === 'gemini') {
-      if (config?.model) return config.model
-      if (this.provider === 'gemini' && this.config.model) return this.config.model
-      return getGeminiModel()
-    }
-
-    if (provider === 'ollama') {
-      if (config?.model) return config.model
-      if (this.provider === 'ollama' && this.config.model) return this.config.model
-      return getOllamaModel()
-    }
-
-    if (config?.model) return config.model
-    if (this.provider === 'groq' && this.config.model) return this.config.model
-    return getGroqModel()
-  }
-
-  private shouldFallbackToGroq(error: unknown): boolean {
-    if (!process.env.GROQ_API_KEY) {
-      return false
-    }
-    if (this.provider !== 'gemini') {
-      return false
-    }
-
-    const err = error as { message?: string; status?: number; code?: string }
-    const message = `${err?.message || ''}`.toLowerCase()
-    const hasQuotaSignal = err?.status === 429 ||
-      err?.code === '429' ||
-      message.includes('429') ||
-      message.includes('quota') ||
-      message.includes('rate limit') ||
-      message.includes('too many requests')
-
-    return hasQuotaSignal && message.includes('generativelanguage')
+    const receipt = recordLLMCall(runtime, attempted, {
+      provider: attempted.provider,
+      model: result.model ?? attempted.model,
+    })
+    config.onInvocation?.(receipt, result.finality)
+    return result.content
   }
 
   formatMessages(

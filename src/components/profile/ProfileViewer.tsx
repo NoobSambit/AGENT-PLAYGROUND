@@ -1,6 +1,6 @@
 'use client'
 
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useState } from 'react'
 import {
   AlertTriangle,
   Brain,
@@ -19,7 +19,7 @@ import {
 import { motion } from 'framer-motion'
 import { Button } from '@/components/ui/button'
 import { LibraryInfluenceTrace } from '@/components/library/LibraryInfluenceTrace'
-import { buildLLMPreferenceHeaders, getClientModelForProvider, LLM_PROVIDER_LABELS } from '@/lib/llm/clientPreference'
+import { buildLLMPreferenceHeaders, LLM_PROVIDER_LABELS } from '@/lib/llm/clientPreference'
 import { useLLMPreferenceStore } from '@/stores/llmPreferenceStore'
 import type {
   AgentRecord,
@@ -40,7 +40,6 @@ import type {
 interface ProfileViewerProps {
   agent: AgentRecord
   refreshToken?: number
-  preferredModel?: string
   onOpenLibraryReview?: () => void
 }
 
@@ -229,9 +228,9 @@ function EmptyState({ title, copy }: { title: string; copy: string }) {
   )
 }
 
-export function ProfileViewer({ agent, refreshToken = 0, preferredModel, onOpenLibraryReview }: ProfileViewerProps) {
+export function ProfileViewer({ agent, refreshToken = 0, onOpenLibraryReview }: ProfileViewerProps) {
   const selectedProvider = useLLMPreferenceStore((state) => state.provider)
-  const activeModel = useMemo(() => preferredModel || getClientModelForProvider(selectedProvider), [preferredModel, selectedProvider])
+  const activeModel = useLLMPreferenceStore((state) => state.model)
 
   const [mode, setMode] = useState<'evolution' | 'analysis' | 'communication'>('analysis')
   const [profileTab, setProfileTab] = useState<'bigfive' | 'mbti' | 'enneagram' | 'insights'>('bigfive')
@@ -396,7 +395,7 @@ export function ProfileViewer({ agent, refreshToken = 0, preferredModel, onOpenL
 
         <div className="flex items-center gap-2">
           <div className="rounded-sm border border-zinc-800/80 bg-zinc-900/60 px-4 py-2.5 text-[11px] font-bold uppercase tracking-[0.18em] text-muted-foreground">
-            {LLM_PROVIDER_LABELS[selectedProvider]} · {activeModel}
+            {[selectedProvider && LLM_PROVIDER_LABELS[selectedProvider], activeModel].filter(Boolean).join(' · ') || 'No model selected'}
           </div>
           <Button variant="outline" size="sm" className="h-10 gap-2 rounded-sm border-zinc-700/60 hover:bg-zinc-800/60 transition-colors" onClick={() => void loadBootstrap(true)} disabled={refreshing}>
             <RefreshCw className={`h-3.5 w-3.5 ${refreshing ? 'animate-spin' : ''}`} />
