@@ -1,94 +1,30 @@
 import assert from 'node:assert/strict'
-import { spawn } from 'node:child_process'
-import { once } from 'node:events'
-import { createWriteStream } from 'node:fs'
-import { mkdir, readFile, writeFile } from 'node:fs/promises'
-import { createServer } from 'node:http'
-import { homedir } from 'node:os'
+import { mkdir, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
-import { setTimeout as delay } from 'node:timers/promises'
 import { startIsolatedApp } from './fixtures/isolated-app.mjs'
+import { startStockOllama, stockModel as model } from './fixtures/stock-ollama.mjs'
 import { assertStock, chat, providerMemory, readJson, recall, runStockCohort } from './fixtures/scoped-memory-cohort.mjs'
 
-const model = 'hf.co/unsloth/Qwen3.5-9B-GGUF:IQ4_XS'
-const output = 'tmp/output-quality-fixes'
-const runnerLog = join(output, 'step-04-stock-ollama.log')
-const host = '127.0.0.1'
-const runnerPort = Number(process.env.MEMORY_STOCK_OLLAMA_PORT ?? 11436)
-const runnerUrl = `http://${host}:${runnerPort}`
+const output = process.env.MEMORY_STOCK_OUTPUT_DIR ?? 'tmp/output-quality-fixes'
 const cleanup = []
-const requests = []
+let upstream
+let requests = []
 const turns = []
 const register = (fn) => cleanup.push(fn)
 await mkdir(output, { recursive: true })
-const log = createWriteStream(runnerLog)
-
-const runner = spawn('ollama', ['serve'], {
-  detached: true, stdio: ['ignore', 'pipe', 'pipe'],
-  env: {
-    ...process.env, OLLAMA_HOST: `${host}:${runnerPort}`,
-    OLLAMA_MODELS: process.env.MEMORY_STOCK_OLLAMA_MODELS ?? join(homedir(), '.ollama', 'models'),
-    OLLAMA_NO_CLOUD: '1', OLLAMA_CONTEXT_LENGTH: '4096', OLLAMA_NUM_PARALLEL: '1',
-    OLLAMA_MAX_LOADED_MODELS: '1', OLLAMA_KEEP_ALIVE: '5m', LLAMA_ARG_CACHE_RAM: '384',
-  },
-})
-runner.stdout.pipe(log, { end: false })
-runner.stderr.pipe(log, { end: false })
-const exit = once(runner, 'exit')
-register(async () => {
-  if (runner.exitCode === null && runner.signalCode === null) runner.kill('SIGTERM')
-  if (!await Promise.race([exit, delay(5000, null, { ref: false })])) {
-    process.kill(-runner.pid, 'SIGKILL')
-    await exit
-  }
-  await new Promise((resolve) => log.end(resolve))
-})
 
 try {
-  let installed
-  for (let elapsed = 0; elapsed < 30000; elapsed += 250) {
-    const response = await fetch(runnerUrl + '/api/tags', { signal: AbortSignal.timeout(1000) }).catch(() => null)
-    assert.equal(runner.exitCode, null, 'the isolated Ollama runner must remain alive')
-    if (response?.ok) {
-      installed = await response.json()
-      break
-    }
-    await delay(250)
-  }
-  const installedTag = installed?.models.find(({ name }) => name === model)
-  assert.ok(installedTag, 'the audited model must be installed in the local model store')
-  const { version } = await (await fetch(runnerUrl + '/api/version')).json()
+  upstream = await startStockOllama(register, {
+    logPath: join(output, 'step-04-stock-ollama.log'),
+    port: Number(process.env.MEMORY_STOCK_OLLAMA_PORT ?? 11436),
+    models: process.env.MEMORY_STOCK_OLLAMA_MODELS,
+  })
+  const { version, installedTag } = upstream
+  requests = upstream.requests
   console.log(JSON.stringify({ version, model, digest: installedTag.digest }))
 
-  // Forward bytes unchanged to stock Ollama while recording actual provider input.
-  const proxy = createServer(async (req, res) => {
-    try {
-      const chunks = []
-      for await (const chunk of req) chunks.push(chunk)
-      const body = chunks.length ? Buffer.concat(chunks) : undefined
-      const entry = req.url === '/api/chat' ? JSON.parse(body) : undefined
-      if (entry) requests.push(entry)
-      const response = await fetch(runnerUrl + req.url, {
-        method: req.method, body, headers: body ? { 'Content-Type': 'application/json' } : {},
-      })
-      const result = Buffer.from(await response.arrayBuffer())
-      if (entry && !entry.stream) {
-        const received = JSON.parse(result)
-        entry.received = {
-          status: response.status, model: received.model, finishReason: received.done_reason,
-          promptTokens: received.prompt_eval_count, replyTokens: received.eval_count, content: received.message?.content,
-        }
-      }
-      res.writeHead(response.status, { 'Content-Type': response.headers.get('content-type') ?? 'application/json' })
-      res.end(result)
-    } catch (error) {
-      res.writeHead(502).end(JSON.stringify({ error: String(error) }))
-    }
-  }).listen(0, host)
-  await once(proxy, 'listening')
-  register(() => new Promise((resolve, reject) => proxy.close((error) => error ? reject(error) : resolve())))
   const app = await startIsolatedApp(register, {
-    LLM_PROVIDER: 'ollama', OLLAMA_BASE_URL: `http://${host}:${proxy.address().port}`, OLLAMA_MODEL: model,
+    LLM_PROVIDER: 'ollama', OLLAMA_BASE_URL: upstream.baseUrl, OLLAMA_MODEL: model,
   })
   const { data: smokeAgent } = await readJson(await app.request('/api/agents', {
     method: 'POST',
@@ -170,4 +106,4 @@ try {
     for (const close of cleanup.reverse()) await close()
   }
 }
-assert.match(await readFile(runnerLog, 'utf8'), /size limit: 384 MiB/)
+await upstream.assertPromptCache()

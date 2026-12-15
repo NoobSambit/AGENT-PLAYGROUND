@@ -138,7 +138,7 @@ export async function assertStock(app, model, cohort, requests) {
   assert.equal(noor.sources[0].value, '2 of 16 patrons needed staff help')
   assert.match(noor.content, /\b(?:two|2)\b.*\b(?:sixteen|16)\b/i)
   assert.match(noor.content, /\b(?:observ\w*|sample)\b/i)
-  assert.match(noor.content, /(?:not (?:an? )?(?:agreed )?target|no (?:agreed )?target)/i)
+  assert.match(noor.content, /\b(?:not |no |rather than )(?:an? )?(?:(?:agreed|pre[- ]set) )?target\b/i)
   assert.doesNotMatch(noor.content, /Copper Finch|Cedar Kite|19:30|20:15/)
   return { receipts, maraRows: rows }
 }

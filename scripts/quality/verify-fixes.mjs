@@ -7,6 +7,7 @@ const suites = new Map([
   [2, './suites/02-runtime.test.mjs'],
   [3, './suites/03-chat-admission.test.mjs'],
   [4, './suites/04-scoped-memory.test.mjs'],
+  [5, './suites/05-library-lifecycle.test.mjs'],
 ])
 
 async function runSuite(label, file) {

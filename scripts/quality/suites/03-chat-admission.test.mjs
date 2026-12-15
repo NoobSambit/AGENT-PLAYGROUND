@@ -569,6 +569,8 @@ test('Concurrent duplicate Chat and replay after a lost response apply one set o
     assert.equal(accepted.library_items.find(({ id }) => id === itemId).usage_count, 1)
     assert.deepEqual(accepted.library_item_usage_events.map(({ item_id, consumer_source_id }) => [item_id, consumer_source_id]),
       [[itemId, recovered.agentMessage.id]])
+    assert.equal(accepted.library_item_usage_events[0].payload.kind, 'supplied_context')
+    assert.ok(accepted.library_item_usage_events[0].payload.sourceRefId)
     t.diagnostic(`Duplicate→409, connection closed, replay=${recovered.agentMessage.id} episode=${episode.id} usage=1`)
   } finally {
     disconnect.abort()
