@@ -35,7 +35,7 @@ import { LearningService } from './learningService'
 import { buildMessageRenderData } from '@/lib/chat/rendering'
 import { dreamService } from './dreamService'
 import { MemoryGraphService } from './memoryGraphService'
-import { applyChatTurnQualityGate } from './outputQuality/chatTurnQuality'
+import { applyChatTurnQualityGate, type ChatTurnQualityReport } from './outputQuality/chatTurnQuality'
 import type { MemoryRecord } from '@/types/database'
 import {
   libraryContextMetadata,
@@ -44,6 +44,8 @@ import {
   shouldRequestLibraryContextForChat,
   type LibraryConsumerContext,
 } from './libraryConsumerContext'
+import { buildLibraryAnswerPrompt, libraryAnswerRequest, libraryPromptSource } from './libraryAnswer'
+import { LibraryService } from './libraryService'
 
 const STOP_WORDS = new Set([
   'the', 'and', 'for', 'are', 'but', 'not', 'you', 'that', 'with', 'this', 'from',
@@ -231,15 +233,24 @@ export class ChatTurnService {
       return fail({ stage: 'preflight', status: 503, code: 'CHAT_PREFLIGHT_FAILED', error: 'Model selection could not be checked. Retry the turn.' })
     }
 
+    const sourceRequest = libraryAnswerRequest(prompt)
+    let libraryContext: LibraryConsumerContext | undefined
+    const promptSources: NonNullable<LibraryConsumerContext['metadata']['libraryPromptSources']> = []
     const llmConfig: LLMConfig = {
       provider: providerInfo.provider,
       model: providerInfo.model,
       runtime: providerInfo,
       finalAnswer: true,
       timeoutMs: 45_000,
+      onPrompt: (system, stage) => {
+        if (!libraryContext) return
+        const sources = (libraryContext.packet?.items ?? [])
+          .filter(item => system.includes(item.promptText))
+          .map(libraryPromptSource)
+        promptSources.push({ stage, sources })
+      },
     }
     let conversationHistory: Array<{ role: 'user' | 'assistant'; content: string }>
-    let libraryContext: LibraryConsumerContext | undefined
     let scopedFacts: ScopedMemoryInput[]
     let response: AgentResponse
     const agentChain = AgentChain.getInstance(agentId)
@@ -257,15 +268,15 @@ export class ChatTurnService {
         .reverse()
         .map((message) => ({ role: message.type === 'user' ? 'user' : 'assistant', content: message.content }))
 
-      if (scopedRecall) conversationHistory = []
+      if (scopedRecall || sourceRequest) conversationHistory = []
       const appraisal = emotionalService.appraiseConversationTurn({
         agent, userMessage: prompt, recentMessages: conversationHistory, linkedMessageId: userId,
       })
-      if (shouldRequestLibraryContextForChat(prompt)) {
+      if (sourceRequest || shouldRequestLibraryContextForChat(prompt)) {
         libraryContext = await requestLibraryConsumerContext({
           agentId,
           consumerFeature: 'chat',
-          query: [prompt, conversationHistory.slice(-3).map((entry) => entry.content).join(' ')].filter(Boolean).join('\n'),
+          query: prompt,
           limit: 2,
           maxChars: 700,
           minConfidence: 0.6,
@@ -275,6 +286,7 @@ export class ChatTurnService {
         emotionalProfile: agent.emotionalProfile,
         emotionalState: appraisal.emotionalState,
         libraryContext: libraryContext?.promptBlock,
+        libraryAnswerPrompt: sourceRequest ? buildLibraryAnswerPrompt(sourceRequest, libraryContext?.packet?.promptText) : undefined,
         scopedMemory: { records: recalled, recall: scopedRecall, remember: isRememberRequest(prompt) },
       })
     } catch {
@@ -295,7 +307,7 @@ export class ChatTurnService {
       })
     }
 
-    let qualityGate
+    let qualityGate: ChatTurnQualityReport
     try {
       qualityGate = await applyChatTurnQualityGate({
         prompt,
@@ -305,6 +317,11 @@ export class ChatTurnService {
         sourcePrompt: response.sourcePrompt,
         llmConfig,
         conversationHistory,
+        libraryAnswer: sourceRequest ? {
+          request: sourceRequest,
+          suppliedItems: () => (libraryContext?.packet?.items ?? []).filter(({ id }) =>
+            promptSources.at(-1)?.sources.some(({ itemId }) => itemId === id)),
+        } : undefined,
       })
     } catch {
       return fail({
@@ -330,6 +347,19 @@ export class ChatTurnService {
         if (current?.metadata?.chatTurn?.attemptId !== attemptId) return inProgress(turnId, current ?? undefined)
         const currentAgent = await AgentService.getAgentById(agentId)
         if (!currentAgent) throw new Error('Chat agent disappeared before acceptance')
+        if (sourceRequest && qualityGate.libraryCitation &&
+          !await LibraryService.isCurrentChatCitation(agentId, qualityGate.libraryCitation)) {
+          qualityGate = { ...qualityGate, libraryCitation: undefined,
+            finalResponse: sourceRequest.abstention, rawModelOutput: sourceRequest.abstention }
+        }
+        if (libraryContext) {
+          libraryContext.metadata.libraryPromptSources = promptSources
+          if (sourceRequest) {
+            const citation = qualityGate.libraryCitation
+            libraryContext.metadata.libraryCitations = citation ? [libraryPromptSource(citation)] : []
+            libraryContext.metadata.libraryAnswerStatus = citation ? 'supported' : 'abstained'
+          }
+        }
         const accepted: AgentResponse = {
           ...response,
           response: qualityGate.finalResponse,
@@ -435,7 +465,7 @@ export class ChatTurnService {
       qualityBlockers: response.qualityGate?.blockerReasons || [],
       scopedFacts,
     })
-    if (isRememberRequest(prompt)) {
+    if (isRememberRequest(prompt) && !libraryContext?.metadata.libraryAnswerStatus) {
       const saved = storedFacts.length || semanticMemories.some((memory) => memory.metadata?.extractionSource === 'user_prompt')
       const receipt = saved ? 'Saved to Memory.'
         : response.memoryFactIds?.length ? 'Already saved in Memory.' : 'No new detail was saved to Memory.'
@@ -506,10 +536,15 @@ ${receipt}` }
     }, assistantId)
 
     if (libraryContext?.promptBlock) {
+      const { libraryCitations, libraryPromptSources } = libraryContext.metadata
+      const supplied = [...new Map(libraryPromptSources?.flatMap(({ sources }) =>
+        sources.map((source) => [source.itemId, source] as const))).values()]
       libraryContext = await recordLibraryConsumerUsage({
         agentId,
         context: libraryContext,
         consumerSourceId: agentMessage.id,
+        promptSources: libraryCitations ?? supplied,
+        citedItemIds: libraryCitations?.map(({ itemId }) => itemId),
       })
       agentMessage = {
         ...agentMessage,
@@ -616,10 +651,12 @@ ${receipt}` }
       ...(learningResult ? ['learning'] : []),
       ...(createdMemory || storedFacts.length > 0 || semanticMemories.length > 0 ? ['memory'] : []),
       ...(personalityUpdate ? ['profile_traits'] : []),
+      ...(libraryContext?.metadata.libraryUsageRecordedAt ? ['library'] : []),
     ]
     const staleDomains = [
       ...(createdMemory || storedFacts.length > 0 || semanticMemories.length > 0 ? ['memory', 'timeline'] : []),
       ...(personalityUpdate ? ['profile_analysis'] : []),
+      ...(libraryContext?.metadata.libraryUsageRecordedAt ? ['library'] : []),
     ]
     const emotionSummary = {
       summary: emotionalService.getEmotionalSummary(

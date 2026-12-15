@@ -41,6 +41,7 @@ interface AgentRuntimeOverrides {
   emotionalProfile?: EmotionalProfile
   emotionalState?: EmotionalState
   libraryContext?: string
+  libraryAnswerPrompt?: string
   scopedMemory?: { records: MemoryRecord[]; recall: boolean; remember: boolean }
 }
 
@@ -146,21 +147,25 @@ export class AgentChain {
       // Refresh cross-turn memory cache so newly persisted memories are available immediately.
       this.memoryChain.clearCache()
       const scoped = runtimeOverrides?.scopedMemory
-      const memoryMessages = scoped?.recall ? [] : await this.memoryChain.loadMemory()
-      const scopedContext = scoped && (scoped.recall || scoped.records.length)
+      const libraryAnswerPrompt = runtimeOverrides?.libraryAnswerPrompt
+      const memoryMessages = scoped?.recall || libraryAnswerPrompt ? [] : await this.memoryChain.loadMemory()
+      const scopedContext = !libraryAnswerPrompt && scoped && (scoped.recall || scoped.records.length)
         ? formatScopedMemoryForChat(scoped.records)
         : undefined
       if (scopedContext) memoryMessages.unshift(new SystemMessage(scopedContext))
 
       // Create system prompt with agent personality and memory
-      const systemPrompt = await this.createSystemPrompt(agent, memoryMessages, userInput, runtimeOverrides)
+      const systemPrompt = libraryAnswerPrompt ?? await this.createSystemPrompt(agent, memoryMessages, userInput, runtimeOverrides)
+      const toolContext = libraryAnswerPrompt || [scopedContext, runtimeOverrides?.libraryContext].filter(Boolean).join('\n\n')
 
       // Check if tools should be used
       const shouldUseTools = this.config.enableTools &&
         this.shouldUseTools(userInput) &&
-        (!config.finalAnswer || this.isSummaryRequest(userInput) || this.isKeywordRequest(userInput))
+        (!config.finalAnswer || this.isSummaryRequest(userInput) || (!libraryAnswerPrompt && this.isKeywordRequest(userInput)))
       const result: AgentResponse = shouldUseTools
-        ? await this.useTools(userInput, agent, memoryMessages, config, { systemPrompt, conversationHistory, scopedContext })
+        ? await this.useTools(userInput, agent, memoryMessages, config, {
+          systemPrompt, conversationHistory, toolContext, sourceOnly: Boolean(libraryAnswerPrompt),
+        })
         : await this.generateDirectResponse(systemPrompt, conversationHistory, userInput, config)
 
       const personalityAnalyses = config.finalAnswer
@@ -171,8 +176,8 @@ export class AgentChain {
         ...result,
         reasoning: result.reasoning || '',
         toolsUsed: result.toolsUsed || [],
-        memoryUsed: memoryMessages.length - Number(Boolean(scopedContext)) + (scoped?.records.length ?? 0),
-        memoryFactIds: scoped?.records.map(({ id }) => id),
+        memoryUsed: memoryMessages.length - Number(Boolean(scopedContext)) + (scopedContext ? scoped?.records.length ?? 0 : 0),
+        memoryFactIds: libraryAnswerPrompt ? [] : scoped?.records.map(({ id }) => id),
         personalityAnalyses,
         ...(config.finalAnswer ? { sourcePrompt: systemPrompt } : {}),
       }
@@ -433,16 +438,25 @@ export class AgentChain {
     agent: AgentRecord,
     memoryMessages: BaseMessage[],
     llmConfig: LLMConfig,
-    source: { systemPrompt: string; conversationHistory: Array<{ role: 'user' | 'assistant', content: string }>; scopedContext?: string },
+    source: {
+      systemPrompt: string
+      conversationHistory: Array<{ role: 'user' | 'assistant', content: string }>
+      toolContext?: string
+      sourceOnly?: boolean
+    },
   ): Promise<AgentResponse> {
     const toolsUsed: string[] = []
     let reasoning = 'Using LangChain tools for enhanced response...'
 
     try {
       const wantsSummary = this.isSummaryRequest(input)
-      const wantsKeywords = this.isKeywordRequest(input)
-      const summaryTarget = wantsSummary ? this.extractSummaryTarget(input) : null
+      const wantsKeywords = !source.sourceOnly && this.isKeywordRequest(input)
+      const summaryTarget = wantsSummary && !source.sourceOnly ? this.extractSummaryTarget(input) : null
       const summaryInput = summaryTarget || input
+      const toolConfig: LLMConfig = {
+        ...llmConfig,
+        onPrompt: llmConfig.onPrompt && ((prompt) => llmConfig.onPrompt?.(prompt, 'tool')),
+      }
 
       let summary: string | null = null
       let summaryExecution: LLMCallReceipt | undefined
@@ -450,9 +464,9 @@ export class AgentChain {
       if (wantsSummary || (!llmConfig.finalAnswer && input.length > 150)) {
         summary = await this.toolExecutor.summarize(summaryInput, {
           force: wantsSummary,
-          context: source.scopedContext,
+          context: source.toolContext,
           llmConfig: {
-            ...llmConfig,
+            ...toolConfig,
             onInvocation: (receipt, finality) => {
               summaryExecution = receipt
               summaryFinality = finality
@@ -470,12 +484,12 @@ export class AgentChain {
       let keywordFinality: LLMFinality | undefined
       const keywords = wantsKeywords || !llmConfig.finalAnswer
         ? await this.toolExecutor.extractKeywords(summaryInput, {
-            ...llmConfig,
+            ...toolConfig,
             onInvocation: (receipt, finality) => {
               keywordExecution = receipt
               keywordFinality = finality
             },
-          }, source.scopedContext)
+          }, source.toolContext)
         : []
       if (keywords && keywords.length > 0) {
         toolsUsed.push('keyword_extractor')

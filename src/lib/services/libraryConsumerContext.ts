@@ -4,6 +4,7 @@ import type {
   LibraryContextItem,
   LibraryContextPacket,
   LibraryInfluenceTraceItem,
+  LibraryPromptSource,
   LibrarySourceType,
 } from '@/types/database'
 
@@ -30,6 +31,8 @@ interface RecordLibraryConsumerUsageInput {
   agentId: string
   context: LibraryConsumerContext
   consumerSourceId?: string
+  promptSources?: LibraryPromptSource[]
+  citedItemIds?: string[]
 }
 
 interface CombinedLibraryPromptBlockEntry {
@@ -156,7 +159,7 @@ export async function requestLibraryConsumerContext(
 export async function recordLibraryConsumerUsage(
   input: RecordLibraryConsumerUsageInput
 ): Promise<LibraryConsumerContext> {
-  const itemIds = input.context.packet?.itemIds || []
+  const itemIds = input.promptSources?.map(({ itemId }) => itemId) ?? input.context.packet?.itemIds ?? []
   if (!input.context.promptBlock || itemIds.length === 0) {
     return input.context
   }
@@ -168,13 +171,15 @@ export async function recordLibraryConsumerUsage(
       consumerSourceId: input.consumerSourceId,
       query: input.context.query,
       relevanceScores: input.context.relevanceScores,
+      promptSources: input.promptSources,
+      citedItemIds: input.citedItemIds,
     })
 
     return {
       ...input.context,
       metadata: {
         ...input.context.metadata,
-        libraryContextItemIds: usage.recordedItemIds.length > 0
+        libraryContextItemIds: !input.promptSources && usage.recordedItemIds.length > 0
           ? usage.recordedItemIds
           : input.context.metadata.libraryContextItemIds,
         libraryUsageRecordedAt: usage.recordedAt,

@@ -164,6 +164,7 @@ async function listValidatedNetworkLibraryKnowledge(queryText: string | undefine
       .filter((detail) => (
         detail.item.status === 'validated' &&
         detail.item.scope === 'network' &&
+        detail.item.visibility !== 'private' &&
         detail.item.payload.contextPolicy?.allowPromptUse !== false
       ))
       .map((detail) => libraryDetailToSharedKnowledge(detail, viewerAgentId))
@@ -179,6 +180,7 @@ async function getValidatedNetworkLibraryDetail(itemId: string): Promise<Library
     !detail ||
     detail.item.status !== 'validated' ||
     detail.item.scope !== 'network' ||
+    detail.item.visibility === 'private' ||
     detail.item.payload.contextPolicy?.allowPromptUse === false
   ) {
     return null

@@ -286,12 +286,13 @@ function buildListConditions(params: LibraryListParams) {
 
   if (params.agentId && params.scope !== 'network') {
     conditions.push(params.includeNetwork
-      ? or(eq(libraryItems.agentId, params.agentId), eq(libraryItems.scope, 'network'))
+      ? or(eq(libraryItems.agentId, params.agentId), and(eq(libraryItems.scope, 'network'), sql`${libraryItems.visibility} <> 'private'`))
       : eq(libraryItems.agentId, params.agentId))
   }
 
   if (params.scope && params.scope !== 'all') {
     conditions.push(eq(libraryItems.scope, params.scope))
+    if (params.scope === 'network') conditions.push(sql`${libraryItems.visibility} <> 'private'`)
   }
 
   if (params.status && params.status !== 'all') {
@@ -394,10 +395,9 @@ export class LibraryRepository {
     return rows.map(mapItemRow).map(toSummary)
   }
 
-  static async getItem(id: string): Promise<LibraryItem | null> {
-    const row = await getDb().query.libraryItems.findFirst({
-      where: eq(libraryItems.id, id),
-    })
+  static async getItem(id: string, lockForUpdate = false): Promise<LibraryItem | null> {
+    const query = getDb().select().from(libraryItems).where(eq(libraryItems.id, id))
+    const [row] = await (lockForUpdate ? query.for('update') : query)
     return row ? mapItemRow(row) : null
   }
 

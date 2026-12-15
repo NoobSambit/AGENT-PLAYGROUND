@@ -21,6 +21,7 @@ import {
 } from '@/lib/llm/runtime'
 import { generateText, type LLMMessage } from '@/lib/llm/provider'
 import { FINAL_ANSWER_INSTRUCTION, readLLMFinality, type LLMFinality } from '@/lib/llm/finality'
+import type { LibraryPromptStage } from '@/types/database'
 
 export interface LLMConfig {
   temperature?: number
@@ -31,6 +32,7 @@ export interface LLMConfig {
   finalAnswer?: boolean
   timeoutMs?: number
   onInvocation?: (receipt: LLMCallReceipt, finality?: LLMFinality) => void
+  onPrompt?: (systemPrompt: string, stage: LibraryPromptStage) => void
 }
 
 function messageText(content: BaseMessage['content']): string {
@@ -162,6 +164,9 @@ export class BaseChain {
   ): Promise<string> {
     const runtime = config.runtime ?? await resolveLLMRuntime(config)
     const input = config.finalAnswer ? prepareFinalAnswer(messages) : messages
+    if (config.onPrompt && input[0] instanceof SystemMessage) {
+      config.onPrompt(messageText(input[0].content), 'generation')
+    }
     if (config.finalAnswer && runtime.provider === 'ollama') {
       // ChatOllama can merge the reasoning field into content even with thinking disabled.
       const rawMessages: LLMMessage[] = input.map(message => ({

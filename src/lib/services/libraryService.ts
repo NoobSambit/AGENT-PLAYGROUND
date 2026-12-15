@@ -5,6 +5,7 @@ import {
   type LibrarySortMode,
 } from '@/lib/repositories/libraryRepository'
 import { asIsoString, generateId } from '@/lib/db/utils'
+import { libraryAnswerRequest } from './libraryAnswer'
 import type {
   AgentRecord,
   LibraryBootstrapResponse,
@@ -12,6 +13,7 @@ import type {
   LibraryContextItem,
   LibraryContextPacket,
   LibraryContextSourceSummary,
+  LibraryPromptSource,
   LibraryFilters,
   LibraryItem,
   LibraryItemDetail,
@@ -143,6 +145,8 @@ export interface LibraryUsageRecordInput {
   consumerSourceId?: string
   query?: string
   relevanceScores?: Record<string, number>
+  promptSources?: LibraryPromptSource[]
+  citedItemIds?: string[]
 }
 
 export interface CollectiveLibraryValidationInput {
@@ -198,7 +202,7 @@ function normalizeOptionalText(value: string | undefined, maxChars = 1000): stri
   return normalizeText(value).slice(0, maxChars)
 }
 
-function truncateText(value: string, maxChars: number): string {
+function truncateText(value: string, maxChars = Infinity): string {
   const normalized = value.replace(/\s+/g, ' ').trim()
   if (normalized.length <= maxChars) {
     return normalized
@@ -216,25 +220,12 @@ function tokenSet(value: string): Set<string> {
     .filter((token) => token.length > 2))
 }
 
-function lexicalOverlap(query: string | undefined, text: string): number {
-  if (!query) {
-    return 0
-  }
+const CONTEXT_STOP_WORDS = new Set(
+  'about according answer approved are available can cannot check could current does for from give handoff have how if instead into library marker may name named need only please respond say should source summarize tell than that the their them there these they this use verify was were what when where which who why will with would you your'.split(' ')
+)
 
-  const queryTokens = tokenSet(query)
-  const textTokens = tokenSet(text)
-  if (queryTokens.size === 0 || textTokens.size === 0) {
-    return 0
-  }
-
-  let matches = 0
-  for (const token of queryTokens) {
-    if (textTokens.has(token)) {
-      matches += 1
-    }
-  }
-
-  return matches / queryTokens.size
+function contextTokens(value: string) {
+  return [...tokenSet(value.replace(/[-_]/g, ' '))].filter(token => !CONTEXT_STOP_WORDS.has(token))
 }
 
 function lexicalSimilarity(left: string, right: string): number {
@@ -278,15 +269,15 @@ function assertTransition(condition: boolean, message: string): void {
 
 function canAccessItem(agentId: string, item: LibraryItem): boolean {
   return item.agentId === agentId ||
-    item.scope === 'network' ||
-    item.relatedAgentIds.includes(agentId)
+    (item.visibility !== 'private' && (item.scope === 'network' || item.relatedAgentIds.includes(agentId)))
+}
+
+export function isLibraryPromptEligible(item: LibraryItem): boolean {
+  return item.status === 'validated' && item.payload.contextPolicy?.allowPromptUse !== false
 }
 
 function canUseItemInPrompt(agentId: string, item: LibraryItem, minConfidence: number): boolean {
-  return canAccessItem(agentId, item) &&
-    item.status === 'validated' &&
-    item.confidence >= minConfidence &&
-    item.payload.contextPolicy?.allowPromptUse !== false
+  return canAccessItem(agentId, item) && isLibraryPromptEligible(item) && item.confidence >= minConfidence
 }
 
 function primarySourceSummary(detail: LibraryItemDetail): LibraryContextSourceSummary | null {
@@ -300,6 +291,7 @@ function primarySourceSummary(detail: LibraryItemDetail): LibraryContextSourceSu
   }
 
   return {
+    sourceRefId: source.id,
     sourceType: source.sourceType,
     sourceId: source.sourceId,
     sourceTitle: source.sourceTitle,
@@ -308,19 +300,20 @@ function primarySourceSummary(detail: LibraryItemDetail): LibraryContextSourceSu
   }
 }
 
-function relevanceScore(detail: LibraryItemDetail, query: string | undefined): number {
+function relevanceScore(detail: LibraryItemDetail, queryTerms: string[] | undefined): number {
+  if (!queryTerms) return detail.item.confidence
+  if (!queryTerms.length) return 0
   const searchable = [
     detail.item.title,
     detail.item.claim,
     detail.item.body,
-    detail.item.category,
     detail.item.tags.join(' '),
     detail.sources.map((source) => source.evidenceSummary).join(' '),
   ].join(' ')
-  const lexical = lexicalOverlap(query, searchable)
-  const confidence = detail.item.confidence
-
-  return clampConfidence(query ? (lexical * 0.65) + (confidence * 0.35) : confidence)
+  const terms = new Set(contextTokens(searchable))
+  const matches = queryTerms.filter(term => terms.has(term)).length
+  if (matches < Math.min(2, queryTerms.length)) return 0
+  return clampConfidence((matches / queryTerms.length) * 0.65 + detail.item.confidence * 0.35)
 }
 
 function makePromptText(params: {
@@ -338,6 +331,9 @@ function makePromptText(params: {
 
   return [
     `- ${params.title} (${params.item.category}, confidence ${params.item.confidence.toFixed(2)}, relevance ${params.relevanceScore.toFixed(2)})`,
+    `  itemId: ${params.item.id}`,
+    `  sourceRefId: ${params.source.sourceRefId}`,
+    `  sourceId: ${params.source.sourceId}`,
     `  Claim: ${params.claim}`,
     `  Context: ${params.bodyExcerpt}`,
     `  Source: ${sourceLabel}. ${params.source.evidenceSummary}`,
@@ -639,6 +635,7 @@ export class LibraryService {
       items,
       selectedItem: selectedItem?.item ? {
         item: selectedItem.item,
+        promptEligible: isLibraryPromptEligible(selectedItem.item),
         sources: selectedItem.sources,
         validations: selectedItem.validations,
         usageEvents: selectedItem.usageEvents,
@@ -685,7 +682,7 @@ export class LibraryService {
       category: input.category,
       status,
       confidence: status === 'validated' ? 0.85 : 0.55,
-      qualityStatus: status === 'validated' ? 'passed' : 'pending',
+      qualityStatus: 'pending',
       visibility: input.visibility || 'agent',
       createdByAgentId: agent.id,
       createdByName: agent.name,
@@ -695,6 +692,8 @@ export class LibraryService {
       tags: uniqueStrings(input.tags),
       relatedAgentIds: uniqueStrings(input.relatedAgentIds),
       usageCount: 0,
+      acceptedAt: status === 'validated' ? now : undefined,
+      acceptedBy: status === 'validated' ? agent.name : undefined,
       createdAt: now,
       updatedAt: now,
       payload,
@@ -748,6 +747,8 @@ export class LibraryService {
         : DEFAULT_CONTEXT_MIN_CONFIDENCE
     )
     const query = normalizeOptionalText(input.query, MAX_CONTEXT_QUERY_CHARS)
+    const queryTerms = query ? contextTokens(query) : undefined
+    const answerRequest = query && libraryAnswerRequest(query)
 
     if (input.category !== undefined && !isValidCategory(input.category)) {
       throw new LibraryServiceError('validation_error', 'category is invalid', 400)
@@ -781,12 +782,13 @@ export class LibraryService {
       const details = (await Promise.all(summaries.map((summary) => LibraryRepository.getItemDetail(summary.id))))
         .filter((detail): detail is LibraryItemDetail => Boolean(detail))
         .filter((detail) => canUseItemInPrompt(agentId, detail.item, minConfidence))
+        .filter((detail) => !answerRequest || !answerRequest.claimTerm || answerRequest.claimTerm.test(detail.item.claim))
         .map((detail) => ({
           detail,
           source: primarySourceSummary(detail),
-          score: relevanceScore(detail, query),
+          score: relevanceScore(detail, queryTerms),
         }))
-        .filter((entry): entry is { detail: LibraryItemDetail; source: LibraryContextSourceSummary; score: number } => Boolean(entry.source))
+        .filter((entry): entry is { detail: LibraryItemDetail; source: LibraryContextSourceSummary; score: number } => Boolean(entry.source) && (!query || entry.score > 0))
         .sort((left, right) => {
           const byRelevance = right.score - left.score
           return byRelevance !== 0 ? byRelevance : right.detail.item.confidence - left.detail.item.confidence
@@ -808,7 +810,7 @@ export class LibraryService {
         }
 
         const item = makeContextItem(entry.detail, entry.source, entry.score, remainingChars)
-        if (!item) {
+        if (!item || (answerRequest && item.claim !== truncateText(entry.detail.item.claim))) {
           continue
         }
 
@@ -827,7 +829,7 @@ export class LibraryService {
         promptText,
         totalChars: promptText.length,
         limits,
-        skippedReason: items.length > 0 ? undefined : 'no_validated_context',
+        skippedReason: items.length > 0 ? undefined : query ? 'no_matching_context' : 'no_validated_context',
       }
     } catch {
       return {
@@ -881,7 +883,10 @@ export class LibraryService {
         query,
         relevanceScore: clampConfidence(input.relevanceScores?.[item.id] ?? 0),
         usedAt: now,
-        payload: {},
+        payload: input.promptSources ? {
+          ...input.promptSources.find((source) => source.itemId === item.id),
+          kind: input.citedItemIds?.includes(item.id) ? 'citation' : 'supplied_context',
+        } : {},
       }))
       const usageEvents = await LibraryRepository.recordUsageEvents(records)
       const recordedItemIds = usageEvents.map((event) => event.itemId)
@@ -902,6 +907,18 @@ export class LibraryService {
         error: 'Library usage recording failed.',
       }
     }
+  }
+
+  // Called in the accepted Chat transaction so a lifecycle update and answer
+  // admission cannot interleave after the final eligibility check.
+  static async isCurrentChatCitation(agentId: string, cited: LibraryContextItem): Promise<boolean> {
+    const item = await LibraryRepository.getItem(cited.id, true)
+    if (!item || !canUseItemInPrompt(agentId, item, 0.6) || truncateText(item.claim) !== cited.claim) {
+      return false
+    }
+    return (await LibraryRepository.listSources(item.id)).some((source) =>
+      source.id === cited.source.sourceRefId && source.sourceId === cited.source.sourceId
+    )
   }
 
   static async acceptReviewItem(agentId: string, itemId: string, input: LibraryActionInput = { action: 'accept' }): Promise<LibraryMutationResponse> {
@@ -1510,6 +1527,7 @@ export class LibraryService {
   private static async toDetailResponse(agentId: string, detail: LibraryItemDetail): Promise<LibraryItemDetailResponse> {
     return {
       item: detail.item,
+      promptEligible: isLibraryPromptEligible(detail.item),
       sources: detail.sources,
       validations: detail.validations,
       usageEvents: detail.usageEvents,

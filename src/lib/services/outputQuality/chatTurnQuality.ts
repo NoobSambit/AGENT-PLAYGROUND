@@ -6,6 +6,8 @@ import { LLMRuntimeError, type LLMCallReceipt } from '@/lib/llm/runtime'
 import { applyFinalQualityGate } from './evaluators'
 import { createValidationReport } from './validators'
 import { detectTextLeakage, OUTPUT_QUALITY_FLAGS } from './flags'
+import { matchLibraryAnswer, type LibraryAnswerRequest } from '@/lib/services/libraryAnswer'
+import type { LibraryContextItem } from '@/types/database'
 
 const CHAT_PROMPT_VERSION = 'phase3-chat-quality-v3'
 const GENERIC_OPENERS = [
@@ -72,6 +74,7 @@ export interface ChatTurnQualityReport {
   validation: ReturnType<typeof createValidationReport>
   blockerReasons: string[]
   warnings: string[]
+  libraryCitation?: LibraryContextItem
 }
 
 function detectStyleSignals(prompt: string): ChatTurnStyleSignals {
@@ -344,6 +347,7 @@ async function rewriteChatReply(params: {
     temperature: 0.2,
     maxTokens: Math.min(params.llmConfig?.maxTokens ?? 900, 900),
     timeoutMs: Math.min(params.llmConfig?.timeoutMs ?? 30_000, 30_000),
+    onPrompt: (prompt) => params.llmConfig?.onPrompt?.(prompt, 'repair'),
     onInvocation: (receipt, outcome) => {
       execution = receipt
       finality = outcome
@@ -381,13 +385,38 @@ export async function applyChatTurnQualityGate(params: {
   llmConfig?: LLMConfig
   conversationHistory?: Array<{ role: 'user' | 'assistant'; content: string }>
   sourcePrompt?: string
+  libraryAnswer?: {
+    request: LibraryAnswerRequest
+    suppliedItems: () => LibraryContextItem[]
+  }
 }): Promise<ChatTurnQualityReport> {
   let response = params.response.trim()
   let execution = params.execution
   let finality = params.finality
   let repairCount = 0
   const styleSignals = detectStyleSignals(params.prompt)
-  let { failureCode, validation, softWarnings } = inspectFinalAnswer(params.prompt, response, finality)
+  let libraryCitation: LibraryContextItem | undefined
+  const inspect = (allowAbstention: boolean) => {
+    const bound = params.libraryAnswer
+    if (bound && !getFinalAnswerFailure(response, finality)) {
+      const items = bound.suppliedItems()
+      libraryCitation = matchLibraryAnswer(response, items)
+      if (libraryCitation) {
+        response = libraryCitation.claim
+      } else if (items.length === 0 || response === bound.request.abstention || allowAbstention) {
+        response = bound.request.abstention
+      } else {
+        const failureCode = 'LIBRARY_ANSWER_UNSUPPORTED'
+        return {
+          failureCode,
+          validation: createValidationReport({ hardFailureFlags: [failureCode], validatorVersion: CHAT_PROMPT_VERSION }),
+          softWarnings: [],
+        }
+      }
+    }
+    return inspectFinalAnswer(params.prompt, response, finality)
+  }
+  let { failureCode, validation, softWarnings } = inspect(false)
 
   if (failureCode) {
     repairCount = 1
@@ -402,7 +431,8 @@ export async function applyChatTurnQualityGate(params: {
       response = repair.response
       execution = repair.execution
       finality = repair.finality
-      const inspected = inspectFinalAnswer(params.prompt, response, finality)
+      libraryCitation = undefined
+      const inspected = inspect(true)
       failureCode = inspected.failureCode
       validation = inspected.validation
       softWarnings = inspected.softWarnings
@@ -451,5 +481,6 @@ export async function applyChatTurnQualityGate(params: {
     validation,
     blockerReasons: gate.blockerReasons,
     warnings: softWarnings,
+    libraryCitation: gate.pass ? libraryCitation : undefined,
   }
 }

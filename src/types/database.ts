@@ -523,7 +523,7 @@ export interface ChatPromptState {
   leaseExpiresAt?: string
 }
 
-export interface MessageMetadata {
+export interface MessageMetadata extends LibraryConsumerMetadata {
   format?: 'plain-text-v1' | 'markdown-v1' | 'blocks-v1'
   render?: MessageRenderData
   langchain?: boolean
@@ -540,11 +540,6 @@ export interface MessageMetadata {
     behaviorTilt: DreamBehaviorTilt
     expiresAt: string
   }
-  libraryContextStatus?: LibraryContextStatus
-  libraryContextItemIds?: string[]
-  libraryContextError?: string
-  libraryUsageRecordedAt?: string
-  libraryContextItems?: LibraryInfluenceTraceItem[]
   chatTurnOutcome?: ChatTurnOutcome
   chatTurn?: ChatPromptState
   execution?: LLMExecutionReceipt
@@ -3018,6 +3013,7 @@ export interface LibraryUsageEvent {
 export type LibraryContextStatus = 'loaded' | 'skipped' | 'failed'
 
 export interface LibraryContextSourceSummary {
+  sourceRefId: string
   sourceType: LibrarySourceType
   sourceId: string
   sourceTitle?: string
@@ -3066,12 +3062,23 @@ export interface LibraryInfluenceTraceItem {
   source: LibraryContextSourceSummary
 }
 
+export interface LibraryPromptSource {
+  itemId: string
+  sourceRefId: string
+  sourceId: string
+}
+
+export type LibraryPromptStage = 'generation' | 'tool' | 'repair'
+
 export interface LibraryConsumerMetadata {
   libraryContextStatus?: LibraryContextStatus
   libraryContextItemIds?: string[]
   libraryContextError?: string
   libraryUsageRecordedAt?: string
   libraryContextItems?: LibraryInfluenceTraceItem[]
+  libraryPromptSources?: Array<{ stage: LibraryPromptStage; sources: LibraryPromptSource[] }>
+  libraryCitations?: LibraryPromptSource[]
+  libraryAnswerStatus?: 'supported' | 'abstained'
 }
 
 export interface LibraryUsageRecordResult {
@@ -3140,7 +3147,7 @@ export interface LibraryBootstrapResponse {
     name: string
   }
   items: LibraryItemSummary[]
-  selectedItem?: LibraryItemDetail
+  selectedItem?: LibraryItemDetail & { promptEligible: boolean }
   stats: LibraryStats
   filters: LibraryFilters
   stale: boolean
@@ -3148,6 +3155,7 @@ export interface LibraryBootstrapResponse {
 
 export interface LibraryItemDetailResponse {
   item: LibraryItem
+  promptEligible: boolean
   sources: LibraryItemSource[]
   validations: LibraryValidation[]
   usageEvents: LibraryUsageEvent[]
