@@ -92,44 +92,15 @@ The canonical semantic fields are especially important:
 
 ## End-To-End Flow
 
-### 1. Chat creates the memory
+### Chat records a turn
 
-The chat turn service creates a conversation episode after both messages exist.
+Chat extracts scoped claims from the user's message. The accepted turn writes the claims and a conversation episode. The episode retains both speakers for historical inspection.
 
-### 2. Fact extraction runs
+Equivalent evidence confirms the same memory record. A changed current value carries a reference to the superseded record, which retains its original user message. Hypotheticals and observations retain their own scope. The graph records contradictions between differing values for a comparable claim. Explicit corrections remain visible as lineage.
 
-The system attempts to extract stable facts from the prompt.
+### Recall selects evidence
 
-Examples:
-
-- name
-- project
-- preference
-- relationship hint
-- operating constraint
-
-### 3. Semantic rows upsert instead of duplicating
-
-If the same fact is confirmed later, the service updates the existing semantic row rather than blindly appending a new one.
-
-That keeps the memory store useful instead of noisy.
-
-### 4. The memory graph is refreshed
-
-The graph is a projection, not the canonical store.
-
-Its job is to make concept relationships inspectable in the UI.
-
-### 5. Recall ranks the best matches
-
-Recall is heuristic:
-
-- keyword overlap
-- summary match
-- content match
-- context match
-- importance
-- semantic memory bonus
+The recall endpoint and Chat use the same scoped selection. Chat sends the selected values and source spans to the provider. The API also returns historical and legacy matches ranked by relevance.
 
 ## Write Rules
 

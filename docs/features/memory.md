@@ -81,19 +81,7 @@ This matters because a `fact` memory created by the system after extraction shou
 
 ### Canonical Fact Memory
 
-A canonical fact memory is a structured memory row with:
-
-- `type = fact`
-- a stable `factKey` inside `metadata`
-- a compact summary
-- a canonical fact statement in `content`
-
-Example:
-
-- summary: `User name: Riya`
-- content: `User name is Riya.`
-
-This is better than only storing a long conversation blob because the prompt can reuse this fact directly.
+A scoped fact has a canonical key and value. Its metadata identifies the subject, attribute, scope, unit when available, and exact excerpts within linked user messages. Corrections create a new value with a reference to the earlier record. Equivalent statements add evidence to the same record.
 
 ## Data Shape
 
@@ -113,16 +101,7 @@ The main memory record fields used by the current system are:
 - `metadata`
 - `isActive`
 
-Important metadata used by the refactored flow:
-
-- `factKey`
-  Stable identifier used to upsert the same fact instead of duplicating it.
-- `factType`
-  High-level category like `identity`, `project`, or `preference`.
-- `canonicalValue`
-  The normalized fact value.
-- `lastConfirmedAt`
-  Last time this fact was observed again in a chat turn.
+New scoped claims use the top-level `canonicalKey`, `canonicalValue`, `evidenceRefs`, `lastConfirmedAt`, and `supersedes` fields. Scope and source spans live in `metadata.scopedFact`. Legacy rows may still carry `factKey` and `factType` in metadata.
 
 ## End-To-End Workflow
 
@@ -130,79 +109,15 @@ Important metadata used by the refactored flow:
 
 The message goes through `POST /api/agents/[id]/chat`.
 
-Inside the chat turn:
+Chat stores the incoming user message and attempts a final reply. The accepted turn writes claims directly from the user's words and stores the episode with both messages. A rejected attempt keeps the user prompt available for retry.
 
-1. the user message is stored in `messages`
-2. the emotion pipeline appraises the message
-3. the model generates a response
-4. the response message is stored in `messages`
-5. memory side effects run after both message IDs exist
+### 2. Update scoped records
 
-This ordering matters because memory rows now link back to real message IDs.
+Chat extracts explicit project values, observations, and supported durable preferences from the user message. Confirming a value adds source evidence. A correction supersedes the prior value while preserving its original source. Hypothetical values stay attached to their scenario. An observation describes the sample the user supplied.
 
-### 2. Conversation Memory Is Written
+### 3. Agent Memory Count Is Updated
 
-After the assistant reply is generated, `chatTurnService` writes a `conversation` memory.
-
-That memory contains:
-
-- combined user and assistant content
-- a summary
-- extracted keywords
-- importance score
-- origin
-- linked message IDs
-
-This gives the system a readable conversation record for later inspection.
-
-### 3. Structured Fact Extraction Runs
-
-The same chat turn also tries to extract stable facts from the user message.
-
-Current extraction focuses on:
-
-- user identity
-- current project
-- simple preferences
-
-If the prompt contains:
-
-`My name is Riya`
-
-the system writes or updates a fact memory for:
-
-- `factKey = identity:name`
-
-If the prompt contains:
-
-`I am building a tea subscription app`
-
-the system writes or updates a fact memory for:
-
-- `factKey = project:a-tea-subscription-app`
-
-### 4. Fact Upsert Prevents Duplication
-
-Fact memory creation is not blind append-only storage.
-
-The service first checks for an existing fact memory with the same `factKey`.
-
-If found:
-
-- content can be refreshed
-- keywords can be merged
-- linked message IDs can be merged
-- metadata gets a new `lastConfirmedAt`
-
-If not found:
-
-- a new `fact` memory row is created
-
-This is one of the biggest quality improvements in the refactor because it prevents the memory system from filling up with many copies of the same fact.
-
-### 5. Agent Memory Count Is Updated
-
-Every active memory write increments `agents.memory_count`.
+Each new active record increments `agents.memory_count`.
 
 Every soft delete decrements it.
 
@@ -210,20 +125,7 @@ The UI should treat the server-side value as the source of truth.
 
 ## How Memory Feeds Back Into Chat
 
-The prompt layer uses `MemoryChain`.
-
-Before each chat generation:
-
-1. the memory cache is cleared for fresh reads
-2. high-importance fact memories are loaded first
-3. recent memories are loaded next
-4. the combined memory context is injected into the system prompt
-
-This is intentional.
-
-Fact memories should be the strongest memory layer for direct factual recall.
-
-Recent conversation memories are still useful, but they should not be the only memory source for things like user name or current project.
+Chat queries scoped records using the latest prompt and sends their values, IDs, and user excerpts to the model. Factual recall replaces raw prior turns with those scoped records. General conversation can still use recent episodes as historical context.
 
 ## Recall Workflow
 
@@ -233,8 +135,8 @@ The recall endpoint is:
 
 The current recall flow:
 
-1. load console memories
-2. score them by:
+1. select the same scoped facts used by Chat
+2. score legacy and episode matches by:
    - keyword overlap
    - shared terms
    - summary match
@@ -242,7 +144,7 @@ The current recall flow:
    - context match
    - importance
    - fact-memory bonus
-3. return sorted results
+3. return scoped facts first and include them separately in `facts`
 4. include simple reasons for why each memory matched
 
 This is still heuristic ranking, not semantic retrieval.
@@ -313,7 +215,7 @@ User says:
 What happens:
 
 1. a conversation memory is created
-2. a fact memory is created with `factKey = identity:name`
+2. a semantic identity record is created with `canonicalKey = identity:user_name`
 3. later, if the user asks:
    `What is my name?`
 4. prompt memory includes the canonical fact row
@@ -333,7 +235,7 @@ User says:
 What happens:
 
 1. a project fact memory is created
-2. if the same fact appears later in another phrasing, the same `factKey` is updated
+2. equivalent evidence is added to the existing canonical record
 3. recall can now surface:
    - `Project: a tea subscription app`
    - the original conversation memory

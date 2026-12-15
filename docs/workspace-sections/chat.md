@@ -4,6 +4,8 @@
 
 The Chat tab is the main interaction loop for an agent. A user sends a prompt, gets a model response, and implicitly updates message history, emotional state, memory, learning observations, and sometimes personality drift.
 
+Factual recall uses agent-scoped user statements from Memory. Chat supplies the same records as the recall endpoint, including the current value, source excerpt, and correction reference. An explicit correction in the latest user prompt takes precedence. Hypotheticals and sample observations keep their original scope. Chat says a requested value is unknown when the available sources omit it. An explicit save request is acknowledged in the reply after the accepted turn writes to Memory.
+
 ## 2. UI entry points and key controls
 
 - Entry point: `chat` tab in `src/app/agents/[id]/page.tsx`.

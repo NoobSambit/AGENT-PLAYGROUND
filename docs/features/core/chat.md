@@ -80,9 +80,9 @@ sequenceDiagram
    - optional dream residue
    - provider/model preference
 6. The output-quality gate can repair the response once if it fails the turn-level rules.
-7. The assistant message is stored with rich metadata.
-8. A conversation memory is written.
-9. Structured semantic facts are extracted and upserted.
+7. The accepted turn writes scoped user claims and their evidence.
+8. The assistant message is stored with rich metadata. Explicit remember requests include the Memory destination.
+9. A conversation episode preserves both speakers.
 10. The memory graph is refreshed.
 11. Learning observations and patterns are updated.
 12. Personality evidence is analyzed.
@@ -95,6 +95,7 @@ The assistant message may include:
 - `reasoning`
 - `toolsUsed`
 - `memoryUsed`
+- `memoryFactIds`
 - `model`
 - `provider`
 - `responseQuality`

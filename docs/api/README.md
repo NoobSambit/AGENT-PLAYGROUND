@@ -56,6 +56,8 @@ These cover roster reads, creation, updates, and deletion. `AgentService` owns t
 - `DELETE /api/agents/[id]/memories/[memoryId]`
 - `GET|POST /api/memory`
 
+Recall takes `{ query, limit? }` and returns `{ results, facts }`. The `facts` array contains scoped user claims with original message spans and correction links. Older episodes appear in `results` as historical context. Chat uses the same scoped records for factual recall.
+
 The agent-scoped routes are the preferred surface. `GET|POST /api/memory` remains a compatibility path for older callers.
 
 ## Agent Workspace Routes

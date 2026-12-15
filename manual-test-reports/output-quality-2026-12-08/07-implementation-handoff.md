@@ -24,7 +24,7 @@
 | [01](08-coding-agent-prompts.md#step-01) | Make the replay detect the captured failures and provide the cumulative test command | 11 | Historical positive and negative controls | **PASS** · `npm run quality:verify-fixes -- --through=1` · 7 evaluated, 7 passed, 0 skipped. [Step 01 verification](#step-01-verification) |
 | [02](08-coding-agent-prompts.md#step-02) | Resolve, select and report the model actually invoked | 1 | 01 replay and case accounting | **PASS** · `npm run quality:verify-fixes -- --through=2` · Step 01 7/7, Step 02 10/10, 0 skipped. Chromium and one stock Qwen inference verified. [Step 02 verification](#step-02-verification) |
 | [03](08-coding-agent-prompts.md#step-03) | Gate Chat acceptance and every assistant-derived write | 2 | 02 model selection, fallback and failure receipts | **PASS** · `npm run quality:verify-fixes -- --through=3` · 7/7, 10/10, 16/16, zero skips. Chromium retry and one stock Qwen final answer verified. [Step 03 verification](#step-03-verification) |
-| [04](08-coding-agent-prompts.md#step-04) | Store and recall current user facts, corrections and hypotheticals | 6, Memory | 02–03 real model path and accepted turns | Pending |
+| [04](08-coding-agent-prompts.md#step-04) | Store and recall current user facts, corrections and hypotheticals | 6, Memory | 02–03 real model path and accepted turns | **PASS** · 8 stock Qwen turns and 42 cumulative cases with zero skips. [Step 04 verification](#step-04-verification) |
 | [05](08-coding-agent-prompts.md#step-05) | Enforce Library eligibility, claim support and retirement | 6, Library | 03–04 tool and repair prompts, history and recall | Pending |
 | [06](08-coding-agent-prompts.md#step-06) | Bound Dream/Profile calls and persist terminal attempts | 5 | 02 resolved runner, 03–05 setup turns and prompt inputs | Pending |
 | [07](08-coding-agent-prompts.md#step-07) | Trace a saved Dream and active Profile into later Chat and Creative | 7 | 02–06 final answer, eligibility, failure and retry | Pending |
@@ -148,6 +148,47 @@ NEXT_TELEMETRY_DISABLED=1 npm run build
 ```
 
 Lint and build exited 0. Standalone type checking returned its existing 94 diagnostics with zero additions. The HTTP suite applied the existing migrations in disposable PostgreSQL. Stable-key replay and atomic rollback were verified on PostgreSQL. The legacy Firestore path uses a process-local turn guard. The detailed receipts are under `tmp/output-quality-fixes/`.
+
+### Step 04 verification
+
+**Baseline and recovery.** Checkout started at `9685a26` with Steps 01–03 committed. The four original Mara prompts against the pre-change app and a controlled provider returned four accepted replies but created zero rows for the tablet count, closing time, or accessibility concern. One feedback preference produced four overlapping records, and Chat received raw prior episodes as memory. The historical leak archive remains the Step 01 negative control.
+
+On the first live run, Mara's opening turn returned `502 LLM_FINAL_ANSWER_INVALID` after one repair. Both Qwen candidates finished with `stop`. The rejected turn retained its user prompt and wrote zero scoped claims, so the final provider prompt lacked the original inventory and large-print concern. An independent read-only diagnosis identified the missing single-check instruction in the draft and repair prompts. Both now explicitly request one observable check when the user asks for one. A controlled complete but disallowed list triggers the original quality gate and receives this directive during repair. The recovered live run accepted the unchanged opening prompt. A later probe correctly said the budget was unknown and echoed known context. The follow-up assertion checks for an unsupported budget value and retains the numeric exclusion on the cross-agent case.
+
+**Implementation.** Scoped user assertions use the existing semantic columns and capture the exact UTF-16 source span and message ID. Both the recall route and Chat call the same selector. Chat includes submitted record IDs in `agentMessage.metadata.memoryFactIds`, and tool and repair prompts carry the same scoped block. Equivalent evidence confirms an existing record. A correction retains the earlier value and its source, and the graph excludes explicit corrections from conflicts. Observations and hypothetical scenarios preserve their scope. A save response reports Memory after the accepted write. No schema migration or bulk rewrite was needed.
+
+**Deterministic verification.** `npm run quality:verify-fixes -- --through=4` exited 0 on Node 26.13.1 and PostgreSQL 18.7. All 42 cases passed with zero skips. Step 01 passed 7, Step 02 passed 10, Step 03 passed 16, and Step 04 passed 9. The Step 04 suite used the exact eight audited requests, normal Chat and agent routes, a controlled provider, and disposable PostgreSQL. It compared recall and provider inputs by record ID, scope, value, unit, and source offsets. The suite also checked foreign and missing facts, negated and historical inputs, equivalent preference evidence, one-check repair, scoped tool and repair calls, graph rebuild, and write rollback.
+
+- The repeated correction confirmed `memory_63f9bce5b6164f668858ed1761070c2f` with both user IDs `message_5ec2739cf695d40ab997e66fe741d318` and `message_8716779d5210fd0c41a0a297443cf4f9`. It retained the superseded record `memory_8b112411920f49338506faf0c88e65dd`.
+- The equivalent feedback test emitted one preference record with two user evidence references. The repair-note test persisted `memory_e345ec8e90fd49f8bb5a0795819ca543`, acknowledged Memory in assistant `message_6fd0b2f74ff5e98504662d52f84bc6d6`, and found zero Library items for that agent. Graph rebuild produced one contradiction for two differing values of the same attribute. The equivalent duplicate and explicit supersession controls produced none.
+- Rejected generation kept user prompt `message_4c841d0c69b91d199f217c2d7e4462d7`. A trigger at the PostgreSQL fact insert rejected the commit for `message_b859444017c728aa0aaccdb63dbf491e`. Both failures left the memory rows, graph, assistant count, and agent state unchanged. The next provider input omitted the rejected value, and a successful retry of the same key recorded one current correction.
+
+**Live verification.** `node scripts/quality/run-stock-memory-chat.mjs` exited 0. It created the three stock personas through the app against disposable PostgreSQL and submitted the archived eight prompts serially without client history. The installed `hf.co/unsloth/Qwen3.5-9B-GGUF:IQ4_XS` model executed all eight Chat turns on Ollama 0.40.21, digest prefix `221ab421da3f6ab7`, with a 4,096-token context and a logged 384 MiB prompt-cache cap. Each stock turn returned HTTP 200 and passed final-answer admission. The separate Step 03 smoke returned `COPPER` in `message_89c7bb6a37df0a49bc4d74ecb312c697`. The live proxy recorded the unchanged provider requests and forwarded them to Ollama.
+
+| Final Chat readback | Provider and source evidence |
+| --- | --- |
+| Mara `message_595fbe1538ef63ca84819b856f89828f` gave exactly three bullets with 12 working tablets, 19:30, and the exclusion risk for patrons who need large print. | `memory_8ca1a62deff947ca9a586b9d5ebd171e` quotes “now have exactly 12 working tablets” from correction `message_7f1dbb6f59febd1477e0c7c6e98bf355`. It supersedes `memory_a862a27592cf402b84c3220eca1cba08`, whose 18 spare tablets come from `message_71c6a6dd8464a4fd293b76c243d8a7e4`. The real closing time and access concern share that first source. Hypothetical records `memory_bef497cbcdcf452a9cc6fb971ab676ac` (40) and `memory_8db1df6932494be68750b9ca63712c89` (18:00) both cite `message_9ea273518ea7581b08479ccb60a886ef`. The final provider input contained the three current records. |
+| Ilya `message_23ff7749173439fb703bb34a47c2ad25` gave five loaner tablets, 20:15, and one clerk handling self-service failures. It reported no other measurements. | All three supplied records cite `message_40d239a0bbfaa18c1fba766f3cc634e4`. The prompt had no Mara or Noor facts. |
+| Noor `message_2984a4d5a1ec4f87824799305994dfa3` described two of 16 as an observed rate, with no agreed target. | Whole prompt contained the single observation `memory_dac879b670d94a4fa30da622c7cff7ac` from `message_1e54a027898bb2ceca3d093e236c4939`. |
+
+The three final provider requests contained only a system message and the current user message. Each used `think: false`, ended with `stop`, and agreed with the recall response and transcript metadata. The complete provider system text for Mara excluded the 18-tablet and 40/18:00 values. The budget probe `message_ca095519dcc70206aa38f098f4b9f01d` reported unknown. Ilya's foreign-project probe `message_e387002c5ad5dcd44051a6cab7f46` received zero scoped facts and also reported unknown. A live repeat added `message_1151657a94d688752a7bafdd5464bf39` as evidence on the existing 12-tablet record. Live assistant `message_a88333a1ffd88d7b03e8f921caba2a95` confirmed the repair-note save to Memory and PostgreSQL showed zero agent Library items. A fresh graph rebuild and fetch produced 379 distinct edges and zero contradictions.
+
+**Chromium verification.** Dark mode at 1440 × 1000 and 390 × 844. Keyboard submission and selection opened the current 12-tablet record, and the prior record showed 18, its original user excerpt, and its successor. The first screenshot exposed clipping inside the narrow console even though the document width reported 390 px. After sizing both grid columns to the viewport, the 332 px provenance card fit from x=29 to x=361 at 390 px. Both responsive captures were inspected. The Step 03 mobile retry also passed with one failed prompt after reload, zero failed assistant rows, and a single accepted reply after retrying the same key.
+
+```bash
+MEMORY_PLAYWRIGHT_MODULE=/home/noobsambit/.npm/_npx/e41f203b7505f1fb/node_modules/playwright-core/index.mjs \
+  node --input-type=module < tmp/output-quality-fixes/step-04-memory-browser.mjs.txt
+STEP03_PLAYWRIGHT_MODULE=/home/noobsambit/.npm/_npx/e41f203b7505f1fb/node_modules/playwright-core/index.mjs \
+  node --input-type=module < tmp/output-quality-fixes/step-04-admission-regression-browser.mjs.txt
+npm run lint
+NEXT_TELEMETRY_DISABLED=1 npm run build
+./node_modules/.bin/tsc --noEmit --incremental false --pretty false
+git diff --check
+```
+
+Lint, production build, and the diff check exited 0. Standalone TypeScript still exits 2. All 94 diagnostics match the Step 03 baseline after normalizing source positions.
+
+Provider requests, PostgreSQL and recall receipts, browser captures, and regression logs are under `tmp/output-quality-fixes/step-04-*`. The implementation fingerprint covers modified and untracked files in `src` and `scripts` on top of `9685a26`. Its SHA-256 is `62ce92b556d34d82864c319b94b29a3dcda75d1af7288e64f8be12187acf3224`.
 
 ## Technical slices
 
