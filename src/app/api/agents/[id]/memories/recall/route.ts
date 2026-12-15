@@ -18,15 +18,19 @@ export async function POST(
     }
 
     const body = await request.json() as { query?: string; limit?: number }
-    if (!body.query?.trim()) {
+    if (typeof body?.query !== 'string' || !body.query.trim()) {
       return NextResponse.json(
         { error: 'query is required' },
         { status: 400 }
       )
     }
 
-    const results = await MemoryService.recallMemories(agentId, body.query.trim(), body.limit || 8)
-    return NextResponse.json({ results })
+    if (body.limit !== undefined && (!Number.isInteger(body.limit) || body.limit < 1 || body.limit > 50)) {
+      return NextResponse.json({ error: 'limit must be an integer from 1 to 50' }, { status: 400 })
+    }
+    const results = await MemoryService.recallMemories(agentId, body.query.trim(), body.limit ?? 8)
+    const facts = results.flatMap(({ memory }) => memory.metadata?.scopedFact ? [memory] : [])
+    return NextResponse.json({ results, facts })
   } catch (error) {
     console.error('Agent memory recall error:', error)
     return NextResponse.json(

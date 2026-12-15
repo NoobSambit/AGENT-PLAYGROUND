@@ -196,6 +196,11 @@ async function handleMemoryOperation(body: MemoryRequest & { memoryData?: Create
       )
     }
 
+    if ((typeof memoryData?.canonicalKey === 'string' && memoryData.canonicalKey.startsWith('chat:'))
+      || memoryData?.metadata?.scopedFact !== undefined) {
+      return NextResponse.json({ error: 'User-sourced memory fields are managed by Chat' }, { status: 400 })
+    }
+
     switch (action) {
       case 'create':
         if (!memoryData) {
@@ -227,6 +232,13 @@ async function handleMemoryOperation(body: MemoryRequest & { memoryData?: Create
           )
         }
 
+        const memory = await MemoryService.getMemoryById(memoryId)
+        if (memory?.agentId !== agentId) {
+          return NextResponse.json({ error: 'Memory not found' }, { status: 404 })
+        }
+        if (memory.metadata?.scopedFact) {
+          return NextResponse.json({ error: 'Correct user-sourced facts through Chat' }, { status: 409 })
+        }
         const success = await MemoryService.updateMemory(memoryId, memoryData)
 
         if (success) {

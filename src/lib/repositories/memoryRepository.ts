@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, gte, lte } from 'drizzle-orm'
+import { and, asc, desc, eq, gte, like, lte } from 'drizzle-orm'
 import { getDb } from '@/lib/db/client'
 import { memories } from '@/lib/db/schema'
 import { asIsoString, compact } from '@/lib/db/utils'
@@ -47,12 +47,14 @@ export class MemoryRepository {
     createdAfter?: string
     createdBefore?: string
     ascending?: boolean
+    canonicalKeyPrefix?: string
   }): Promise<MemoryRecord[]> {
     const conditions = [
       eq(memories.agentId, agentId),
       options?.activeOnly === false ? undefined : eq(memories.isActive, true),
       options?.type ? eq(memories.type, options.type) : undefined,
       options?.origin ? eq(memories.origin, options.origin) : undefined,
+      options?.canonicalKeyPrefix ? like(memories.canonicalKey, `${options.canonicalKeyPrefix}%`) : undefined,
       options?.createdAfter ? gte(memories.timestamp, asIsoString(options.createdAfter)) : undefined,
       options?.createdBefore ? lte(memories.timestamp, asIsoString(options.createdBefore)) : undefined,
     ].filter(Boolean)

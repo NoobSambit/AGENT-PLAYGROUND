@@ -23,11 +23,14 @@ import {
   MemoryRecallResult,
   MemoryRecord,
   MemoryStatsSummary,
+  MessageRecord,
   UpdateMemoryData,
 } from '@/types/database'
 import { AgentService } from './agentService'
+import { memoryKeyPart, normalizeClaimValue, selectScopedChatFacts, type ScopedMemoryInput } from './scopedMemory'
 
 const MEMORIES_COLLECTION = 'memories'
+const CHAT_FACT_KEY_PREFIX = 'chat:'
 const SEMANTIC_MEMORY_TYPES = new Set<MemoryRecord['type']>([
   'fact',
   'preference',
@@ -313,72 +316,74 @@ export class MemoryService {
     }
   }
 
-  static async upsertFactMemory(params: {
-    agentId: string
-    factKey: string
-    content: string
-    summary: string
-    keywords: string[]
-    importance?: number
-    context: string
-    linkedMessageIds?: string[]
-    metadata?: Record<string, unknown>
-  }): Promise<MemoryRecord | null> {
-    try {
-      const existingFacts = await this.getMemoriesByType(params.agentId, 'fact')
-      const existing = existingFacts.find((memory) => memory.metadata?.factKey === params.factKey)
+  static async getScopedChatMemories(agentId: string): Promise<MemoryRecord[]> {
+    const rows = readsFromPostgres(getPersistenceMode())
+      ? await MemoryRepository.listByAgent(agentId, { canonicalKeyPrefix: CHAT_FACT_KEY_PREFIX })
+      : await listMemoriesFromFirestore(agentId)
+    return withoutRejectedChatSources(agentId, rows.filter((memory) => Boolean(memory.metadata?.scopedFact)))
+  }
 
-      const nextMetadata = {
-        ...(existing?.metadata || {}),
-        ...(params.metadata || {}),
-        factKey: params.factKey,
-        lastConfirmedAt: new Date().toISOString(),
+  // Chat calls this under the accepted turn's agent lock and PostgreSQL transaction.
+  static async storeScopedChatFacts(message: MessageRecord, facts: ScopedMemoryInput[]): Promise<MemoryRecord[]> {
+    if (!facts.length) return []
+    const active = await this.getScopedChatMemories(message.agentId)
+    const stored = []
+    for (const fact of facts) {
+      const { value, start, text, ...claim } = fact
+      const canonicalKey = `${CHAT_FACT_KEY_PREFIX}${claim.scope}:${memoryKeyPart(claim.subject)}:${claim.attribute}`
+      const source = { messageId: message.id, start, end: start + text.length, text }
+      const versioned = claim.scope === 'real' || claim.scope === 'preference'
+      const current = active.find((memory) => memory.canonicalKey === canonicalKey && !memory.metadata?.scopedFact?.supersededBy
+        && (versioned || memory.evidenceRefs?.includes(message.id)))
+
+      if (current && normalizeClaimValue(current.canonicalValue ?? '') === normalizeClaimValue(value)) {
+        const sources = current.metadata!.scopedFact!.sources
+        if (sources.some((entry) => entry.messageId === source.messageId && entry.start === source.start)) continue
+        const updated = {
+          ...current,
+          linkedMessageIds: mergeStringArrays(current.linkedMessageIds, [message.id]),
+          evidenceRefs: mergeStringArrays(current.evidenceRefs, [message.id]),
+          lastConfirmedAt: [current.lastConfirmedAt ?? current.timestamp, message.timestamp].sort().at(-1),
+          metadata: { ...current.metadata, scopedFact: { ...current.metadata!.scopedFact!, sources: [...sources, source] } },
+        }
+        if (!await this.updateMemory(current.id, updated)) throw new Error('Memory evidence could not be confirmed')
+        Object.assign(current, updated)
+        stored.push(updated)
+        continue
       }
 
-      if (existing) {
-        const updated = await this.updateMemory(existing.id, {
-          content: normalizeMemoryText(params.content),
-          summary: normalizeMemoryText(params.summary),
-          keywords: mergeStringArrays(existing.keywords, params.keywords),
-          importance: Math.max(existing.importance, params.importance ?? existing.importance),
-          context: params.context,
-          linkedMessageIds: mergeStringArrays(existing.linkedMessageIds, params.linkedMessageIds),
-          canonicalKey: params.factKey,
-          canonicalValue: typeof params.metadata?.canonicalValue === 'string'
-            ? params.metadata.canonicalValue
-            : existing.canonicalValue,
-          confidence: Math.max(existing.confidence || 0, 0.7),
-          evidenceRefs: mergeStringArrays(existing.evidenceRefs, params.linkedMessageIds),
-          lastConfirmedAt: nextMetadata.lastConfirmedAt as string,
-          metadata: nextMetadata,
-        })
-
-        return updated ? await this.getMemoryById(existing.id) : null
-      }
-
-      return this.createMemory({
-        agentId: params.agentId,
-        type: 'fact',
-        content: normalizeMemoryText(params.content),
-        summary: normalizeMemoryText(params.summary),
-        keywords: mergeStringArrays(params.keywords, [params.factKey]),
-        importance: params.importance ?? 8,
-        context: params.context,
-        origin: 'system',
-        linkedMessageIds: params.linkedMessageIds || [],
-        canonicalKey: params.factKey,
-        canonicalValue: typeof params.metadata?.canonicalValue === 'string'
-          ? params.metadata.canonicalValue
-          : params.summary,
-        confidence: 0.7,
-        evidenceRefs: params.linkedMessageIds || [],
-        lastConfirmedAt: nextMetadata.lastConfirmedAt as string,
-        metadata: nextMetadata,
+      const stale = current && (current.lastConfirmedAt ?? current.timestamp) > message.timestamp
+      const record = await this.createMemory({
+        agentId: message.agentId,
+        origin: 'conversation',
+        type: claim.scope === 'preference' ? 'preference' : 'fact',
+        content: text,
+        summary: `${claim.subject}: ${claim.attribute.replaceAll('-', ' ')} — ${value}`,
+        context: `User-sourced ${claim.scope} memory`,
+        keywords: [claim.subject.toLowerCase(), ...claim.attribute.split('-')],
+        importance: 9,
+        confidence: 1,
+        canonicalKey,
+        canonicalValue: value,
+        supersedes: current && !stale ? [current.id] : [],
+        linkedMessageIds: [message.id],
+        evidenceRefs: [message.id],
+        lastConfirmedAt: message.timestamp,
+        metadata: { scopedFact: { ...claim, sources: [source], ...(current && stale ? { supersededBy: current.id } : {}) } },
       })
-    } catch (error) {
-      console.error('Error upserting fact memory:', error)
-      return null
+      if (!record) throw new Error('Scoped memory could not be saved')
+      active.unshift(record)
+      stored.push(record)
+
+      if (current) {
+        const updates = stale
+          ? { supersedes: mergeStringArrays(current.supersedes, [record.id]) }
+          : { metadata: { ...current.metadata, scopedFact: { ...current.metadata!.scopedFact!, supersededBy: record.id } } }
+        if (!await this.updateMemory(current.id, updates)) throw new Error('Memory correction lineage could not be saved')
+        Object.assign(current, updates)
+      }
     }
+    return stored
   }
 
   static async upsertSemanticMemory(params: {
@@ -741,8 +746,20 @@ export class MemoryService {
         return []
       }
 
-      const candidates = await this.listConsoleMemories(agentId, { limit: 200 })
-      const memories = await withoutRejectedChatSources(agentId, candidates)
+      const [candidates, scoped] = await Promise.all([
+        this.listConsoleMemories(agentId, { limit: 200 }),
+        this.getScopedChatMemories(agentId),
+      ])
+      const authoritative: MemoryRecallResult[] = selectScopedChatFacts(queryText, scoped, maxMemories).map((memory) => {
+        const fact = memory.metadata!.scopedFact!
+        return {
+          memory,
+          score: 100,
+          reasons: [fact.supersededBy ? 'Superseded user statement' : `User-sourced ${fact.scope} memory`],
+          hitType: 'semantic',
+        }
+      })
+      const memories = await withoutRejectedChatSources(agentId, candidates.filter((memory) => !memory.metadata?.scopedFact))
       const queryWords = trimmedQueryWords(trimmedQuery)
       const themeQuery = queryWords.some((word) => ['theme', 'themes', 'writing', 'creative', 'creativity', 'motif', 'motifs', 'imagery', 'aesthetic', 'taste'].includes(word))
       const { MemoryGraphService } = await import('./memoryGraphService')
@@ -866,10 +883,10 @@ export class MemoryService {
         }
       }))
 
-      return scoredMemories
+      const historical = scoredMemories
         .filter((item) => item.score > 0 && item.reasons.length > 0)
         .sort((a, b) => b.score - a.score)
-        .slice(0, maxMemories)
+      return [...authoritative, ...historical].slice(0, maxMemories)
     } catch (error) {
       console.error('Error recalling memories:', error)
       return []

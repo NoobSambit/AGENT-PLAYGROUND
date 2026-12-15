@@ -24,6 +24,10 @@ import { AgentService } from './agentService'
 import { agentStatsService } from './agentStatsService'
 import { emotionalService } from './emotionalService'
 import { MemoryService } from './memoryService'
+import {
+  extractScopedChatFacts, isRememberRequest, isScopedRecall, selectScopedChatFacts,
+  type ScopedMemoryInput,
+} from './scopedMemory'
 import { MessageService } from './messageService'
 import { PersonalityEventService } from './personalityEventService'
 import { PersonalityService } from './personalityService'
@@ -236,16 +240,24 @@ export class ChatTurnService {
     }
     let conversationHistory: Array<{ role: 'user' | 'assistant'; content: string }>
     let libraryContext: LibraryConsumerContext | undefined
+    let scopedFacts: ScopedMemoryInput[]
     let response: AgentResponse
     const agentChain = AgentChain.getInstance(agentId)
     try {
-      const previous = await MessageService.getRecentMessagesByAgentId(agentId, 30)
+      const [previous, memories] = await Promise.all([
+        MessageService.getRecentMessagesByAgentId(agentId, 30),
+        MemoryService.getScopedChatMemories(agentId),
+      ])
+      scopedFacts = extractScopedChatFacts(prompt, memories)
+      const recalled = selectScopedChatFacts(prompt, memories)
+      const scopedRecall = isScopedRecall(prompt, recalled) || scopedFacts.some(({ scope }) => scope === 'hypothetical')
       conversationHistory = previous
         .filter((message) => message.id !== userId && isUsableChatMessage(message))
         .slice(0, 10)
         .reverse()
         .map((message) => ({ role: message.type === 'user' ? 'user' : 'assistant', content: message.content }))
 
+      if (scopedRecall) conversationHistory = []
       const appraisal = emotionalService.appraiseConversationTurn({
         agent, userMessage: prompt, recentMessages: conversationHistory, linkedMessageId: userId,
       })
@@ -263,6 +275,7 @@ export class ChatTurnService {
         emotionalProfile: agent.emotionalProfile,
         emotionalState: appraisal.emotionalState,
         libraryContext: libraryContext?.promptBlock,
+        scopedMemory: { records: recalled, recall: scopedRecall, remember: isRememberRequest(prompt) },
       })
     } catch {
       return fail({
@@ -327,7 +340,7 @@ export class ChatTurnService {
         }
         return this.commitAcceptedTurn({
           agent: currentAgent, assistantId, turnId, prompt, userMessage: current,
-          response: accepted, conversationHistory, libraryContext, providerInfo,
+          response: accepted, conversationHistory, libraryContext, providerInfo, scopedFacts,
         })
       })
     } catch {
@@ -387,6 +400,7 @@ export class ChatTurnService {
         reasoning: metadata?.reasoning,
         toolsUsed: metadata?.toolsUsed,
         memoryUsed: metadata?.memoryUsed,
+        memoryFactIds: metadata?.memoryFactIds,
       },
       emotionSummary: outcome?.emotionSummary ?? {
         summary: typeof metadata?.emotionSummary === 'string' ? metadata.emotionSummary : '',
@@ -398,7 +412,7 @@ export class ChatTurnService {
   }
 
   private async commitAcceptedTurn({
-    agent, assistantId, turnId, prompt, userMessage, response, conversationHistory, providerInfo, libraryContext,
+    agent, assistantId, turnId, prompt, userMessage, response, conversationHistory, providerInfo, libraryContext, scopedFacts,
   }: {
     agent: AgentRecord
     assistantId: string
@@ -409,8 +423,27 @@ export class ChatTurnService {
     conversationHistory: Array<{ role: 'user' | 'assistant'; content: string }>
     providerInfo: LLMRequestRuntime
     libraryContext?: LibraryConsumerContext
+    scopedFacts: ScopedMemoryInput[]
   }): Promise<ChatTurnSuccess> {
     const agentId = agent.id
+    const storedFacts = await MemoryService.storeScopedChatFacts(userMessage, scopedFacts)
+    const semanticMemories = await this.persistSemanticMemories({
+      agentId,
+      prompt,
+      response: response.response,
+      linkedMessageIds: [userMessage.id, assistantId],
+      qualityBlockers: response.qualityGate?.blockerReasons || [],
+      scopedFacts,
+    })
+    if (isRememberRequest(prompt)) {
+      const saved = storedFacts.length || semanticMemories.some((memory) => memory.metadata?.extractionSource === 'user_prompt')
+      const receipt = saved ? 'Saved to Memory.'
+        : response.memoryFactIds?.length ? 'Already saved in Memory.' : 'No new detail was saved to Memory.'
+      response = { ...response, response: `${response.response.trimEnd()}
+
+${receipt}` }
+    }
+
     const activeDreamImpression = dreamService.getActiveImpression(agent)
     const appraisal = emotionalService.appraiseConversationTurn({
       agent, userMessage: prompt, recentMessages: conversationHistory, linkedMessageId: userMessage.id,
@@ -436,6 +469,7 @@ export class ChatTurnService {
         reasoning: response.reasoning,
         toolsUsed: response.toolsUsed,
         memoryUsed: response.memoryUsed,
+        memoryFactIds: response.memoryFactIds,
         model: execution?.executed?.model,
         provider: execution?.executed?.provider,
         execution,
@@ -491,7 +525,7 @@ export class ChatTurnService {
       agentId,
       type: 'conversation_episode',
       content: `User: ${prompt}\nAssistant: ${response.response}`,
-      summary: this.generateConversationMemorySummary(prompt, response.response),
+      summary: this.generateConversationMemorySummary(prompt, scopedFacts),
       keywords: this.extractConversationKeywords(prompt, response.response),
       importance: this.calculateConversationMemoryImportance(prompt, response.response),
       context: 'Regular conversation',
@@ -507,21 +541,7 @@ export class ChatTurnService {
     })
 
     if (!createdMemory) throw new Error('Accepted conversation episode could not be saved')
-    const semanticMemories = await this.persistSemanticMemories({
-      agentId,
-      prompt,
-      response: response.response,
-      linkedMessageIds: [userMessage.id, agentMessage.id],
-      qualityBlockers: response.qualityGate?.blockerReasons || [],
-    })
-
-    const createdFactMemories = await this.persistStructuredFacts({
-      agentId,
-      prompt,
-      linkedMessageIds: [userMessage.id, agentMessage.id],
-    })
-
-    await this.updateMemoryGraph([createdMemory, ...semanticMemories].filter((memory): memory is MemoryRecord => Boolean(memory)))
+    await this.updateMemoryGraph([createdMemory, ...storedFacts, ...semanticMemories])
 
     if (finalizedEmotion.events.length > 0) {
       const semanticThemes = semanticMemories
@@ -594,11 +614,11 @@ export class ChatTurnService {
       'emotion',
       'stats',
       ...(learningResult ? ['learning'] : []),
-      ...(createdMemory || createdFactMemories > 0 || semanticMemories.length > 0 ? ['memory'] : []),
+      ...(createdMemory || storedFacts.length > 0 || semanticMemories.length > 0 ? ['memory'] : []),
       ...(personalityUpdate ? ['profile_traits'] : []),
     ]
     const staleDomains = [
-      ...(createdMemory || createdFactMemories > 0 || semanticMemories.length > 0 ? ['memory', 'timeline'] : []),
+      ...(createdMemory || storedFacts.length > 0 || semanticMemories.length > 0 ? ['memory', 'timeline'] : []),
       ...(personalityUpdate ? ['profile_analysis'] : []),
     ]
     const emotionSummary = {
@@ -701,15 +721,9 @@ export class ChatTurnService {
     return agentStatsService.updateLongestConversation(stats, stats.totalMessages)
   }
 
-  private generateConversationMemorySummary(input: string, output: string): string {
-    const extractedFacts = this.extractStructuredFacts(input)
-    if (extractedFacts.length > 0) {
-      return extractedFacts.map((fact) => fact.summary).join(' • ').slice(0, 140)
-    }
-
-    const combined = `${input} ${output}`
-    const words = combined.split(/\s+/).filter((word) => word.length > 4)
-    const keyPhrases = words.slice(0, 8).join(' ')
+  private generateConversationMemorySummary(input: string, facts: ScopedMemoryInput[]): string {
+    if (facts.length) return facts.map((fact) => `${fact.subject}: ${fact.value}`).join(' • ').slice(0, 140)
+    const keyPhrases = input.trim().replace(/\s+/g, ' ')
 
     return keyPhrases.length > 100
       ? `${keyPhrases.substring(0, 97)}...`
@@ -718,7 +732,7 @@ export class ChatTurnService {
 
   private extractConversationKeywords(input: string, output: string): string[] {
     const text = `${input} ${output}`.toLowerCase()
-    const keywords: string[] = this.extractStructuredFacts(input).flatMap((fact) => fact.keywords)
+    const keywords: string[] = []
     const questionWords = ['what', 'how', 'why', 'when', 'where', 'who', 'which']
 
     questionWords.forEach((word) => {
@@ -757,50 +771,15 @@ export class ChatTurnService {
     return Math.min(10, importance)
   }
 
-  private async persistStructuredFacts(params: {
-    agentId: string
-    prompt: string
-    linkedMessageIds: string[]
-  }): Promise<number> {
-    const facts = this.extractStructuredFacts(params.prompt)
-    if (facts.length === 0) {
-      return 0
-    }
-
-    let written = 0
-
-    for (const fact of facts) {
-      const record = await MemoryService.upsertFactMemory({
-        agentId: params.agentId,
-        factKey: fact.key,
-        content: fact.content,
-        summary: fact.summary,
-        keywords: fact.keywords,
-        importance: fact.importance,
-        context: fact.context,
-        linkedMessageIds: params.linkedMessageIds,
-        metadata: {
-          factType: fact.factType,
-          canonicalValue: fact.value,
-        },
-      })
-
-      if (record) {
-        written += 1
-      }
-    }
-
-    return written
-  }
-
   private async persistSemanticMemories(params: {
     agentId: string
     prompt: string
     response: string
     linkedMessageIds: string[]
     qualityBlockers: string[]
+    scopedFacts: ScopedMemoryInput[]
   }): Promise<MemoryRecord[]> {
-    const abstractions = this.extractSemanticMemories(params.prompt, params.response)
+    const abstractions = this.extractSemanticMemories(params.prompt, params.response, params.scopedFacts)
     if (abstractions.length === 0) {
       return []
     }
@@ -808,6 +787,7 @@ export class ChatTurnService {
     const stored: MemoryRecord[] = []
 
     for (const abstraction of abstractions) {
+      const sourceIds = abstraction.source === 'user_prompt' ? params.linkedMessageIds.slice(0, 1) : params.linkedMessageIds
       const memory = await MemoryService.upsertSemanticMemory({
         agentId: params.agentId,
         type: abstraction.type,
@@ -819,8 +799,8 @@ export class ChatTurnService {
         importance: abstraction.importance,
         confidence: abstraction.confidence,
         context: abstraction.context,
-        linkedMessageIds: params.linkedMessageIds,
-        evidenceRefs: params.linkedMessageIds,
+        linkedMessageIds: sourceIds,
+        evidenceRefs: sourceIds,
         metadata: {
           semanticCategory: abstraction.type,
           extractionSource: abstraction.source,
@@ -836,7 +816,7 @@ export class ChatTurnService {
     return stored
   }
 
-  private extractSemanticMemories(prompt: string, response: string): Array<{
+  private extractSemanticMemories(prompt: string, response: string, scopedFacts: ScopedMemoryInput[]): Array<{
     type: Extract<MemoryRecord['type'], 'preference' | 'project' | 'relationship' | 'identity' | 'operating_constraint' | 'artifact_summary' | 'tension_snapshot'>
     canonicalKey: string
     canonicalValue: string
@@ -863,6 +843,14 @@ export class ChatTurnService {
 
     const normalizedPrompt = prompt.trim()
     const promptLower = normalizedPrompt.toLowerCase()
+    if (scopedFacts.some((fact) => fact.scope === 'hypothetical') && !scopedFacts.some((fact) => fact.scope !== 'hypothetical')) {
+      return []
+    }
+    const scopedPreferences = scopedFacts.filter((fact) => fact.scope === 'preference')
+    const overlapsScopedPreference = (match: RegExpMatchArray) => scopedPreferences.some((fact) => {
+      const start = match.index ?? 0
+      return start < fact.start + fact.text.length && fact.start < start + match[0].length
+    })
 
     const pushAbstraction = (entry: typeof abstractions[number]) => {
       if (!entry.canonicalValue) return
@@ -946,7 +934,7 @@ export class ChatTurnService {
     ]
     for (const { regex, prefix } of preferencePatterns) {
       const match = normalizedPrompt.match(regex)
-      if (!match) continue
+      if (!match || overlapsScopedPreference(match)) continue
       const preference = this.normalizeFactValue((match[2] || match[1] || match[0]).replace(/^more\s+/i, ''))
       if (prefix === 'preference' && isNarrativePreference(preference)) continue
       pushAbstraction({
@@ -971,7 +959,8 @@ export class ChatTurnService {
       { regex: /\b(?:i want|give me|i need)\s+(?:encouragement|validation|support|reassurance)\b/i, style: 'encouragement and reassurance', antiStyle: 'harsh criticism' },
     ]
     for (const { regex, style, antiStyle } of feedbackStylePatterns) {
-      if (!regex.test(promptLower)) continue
+      const match = normalizedPrompt.match(regex)
+      if (!match || overlapsScopedPreference(match)) continue
       const content = style.includes(' over ') || style.includes(antiStyle)
         ? `The user explicitly prefers ${style}.`
         : `The user explicitly prefers ${style} over ${antiStyle}.`
@@ -1125,7 +1114,7 @@ export class ChatTurnService {
     }
 
     const constraintMatch = normalizedPrompt.match(/\b(?:can\'t|cannot|must|need to|only have|within|without)\s+([^.!?\n]{4,120})/i)
-    if (constraintMatch) {
+    if (constraintMatch && !overlapsScopedPreference(constraintMatch)) {
       const constraint = this.normalizeFactValue(constraintMatch[1])
       pushAbstraction({
         type: 'operating_constraint',
@@ -1168,7 +1157,8 @@ export class ChatTurnService {
     }
 
     if (
-      /\b(build|create|write|draft|outline|plan|ship|design|refactor)\b/.test(promptLower)
+      !isScopedRecall(prompt, [])
+      && /\b(build|create|write|draft|outline|plan|ship|design|refactor)\b/.test(promptLower)
       && response.trim().length >= 80
     ) {
       const artifactSummary = response
@@ -1190,75 +1180,6 @@ export class ChatTurnService {
     }
 
     return abstractions
-  }
-
-  private extractStructuredFacts(input: string): Array<{
-    key: string
-    factType: 'identity' | 'project' | 'preference'
-    value: string
-    content: string
-    summary: string
-    keywords: string[]
-    importance: number
-    context: string
-  }> {
-    const facts: Array<{
-      key: string
-      factType: 'identity' | 'project' | 'preference'
-      value: string
-      content: string
-      summary: string
-      keywords: string[]
-      importance: number
-      context: string
-    }> = []
-
-    const nameMatch = input.match(/\bmy name is\s+([A-Za-z][A-Za-z'-]+(?:\s+[A-Za-z][A-Za-z'-]+){0,2})/i)
-    if (nameMatch) {
-      const name = this.normalizeFactValue(nameMatch[1])
-      facts.push({
-        key: 'identity:name',
-        factType: 'identity',
-        value: name,
-        content: `User name is ${name}.`,
-        summary: `User name: ${name}`,
-        keywords: [name.toLowerCase(), 'name', 'identity'],
-        importance: 10,
-        context: 'User identity',
-      })
-    }
-
-    const projectMatch = input.match(/\b(?:please remember that\s+)?(?:i am|i'm|im)?\s*(?:building|working on|creating|launching|developing)\s+([^.!?\n]+)/i)
-    if (projectMatch) {
-      const project = this.normalizeFactValue(projectMatch[1].replace(/\b(today|right now|currently)\b/gi, '').trim())
-      facts.push({
-        key: `project:${this.slugify(project)}`,
-        factType: 'project',
-        value: project,
-        content: `User is building ${project}.`,
-        summary: `Project: ${project}`,
-        keywords: [...extractTopicsFromText(project), 'project', 'building'],
-        importance: 9,
-        context: 'Current user project',
-      })
-    }
-
-    const preferenceMatch = input.match(/\bi\s+(?:prefer|like|love)\s+([^.!?\n]{3,80})/i)
-    if (preferenceMatch) {
-      const preference = this.normalizeFactValue(preferenceMatch[1])
-      facts.push({
-        key: `preference:${this.slugify(preference)}`,
-        factType: 'preference',
-        value: preference,
-        content: `User preference: ${preference}.`,
-        summary: `Preference: ${preference}`,
-        keywords: [...extractTopicsFromText(preference), 'preference'],
-        importance: 7,
-        context: 'User preference',
-      })
-    }
-
-    return facts
   }
 
   private normalizeFactValue(value: string): string {
