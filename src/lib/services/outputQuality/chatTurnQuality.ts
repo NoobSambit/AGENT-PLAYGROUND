@@ -266,7 +266,11 @@ function validateChatResponse(prompt: string, response: string) {
   return { validation, softWarnings }
 }
 
-function buildRepairInstructions(styleSignals: ChatTurnStyleSignals): string[] {
+export function requestsSingleCheck(text: string): boolean {
+  return /\b(?:suggest|give (?:me|us)|propose|name) one (?:concrete|practical|specific) (?:check|test)\b/i.test(text)
+}
+
+function buildRepairInstructions(styleSignals: ChatTurnStyleSignals, prompt: string): string[] {
   const instructions: string[] = []
 
   // Always-on base instructions
@@ -286,6 +290,10 @@ function buildRepairInstructions(styleSignals: ChatTurnStyleSignals): string[] {
 
   if (styleSignals.concreteNextMoveRequested) {
     instructions.push('End with exactly one concrete next move anchored to a specific action and timeframe. Not a list, not a menu—one move.')
+  }
+
+  if (requestsSingleCheck(prompt)) {
+    instructions.push('Give exactly one observable check anchored to the latest request in one short paragraph. Omit headings, lists, and alternatives.')
   }
 
   if (styleSignals.diagnosisRequested) {
@@ -319,7 +327,7 @@ async function rewriteChatReply(params: {
     new SystemMessage([
       params.sourcePrompt,
       'Rewrite one assistant reply for higher surface quality. Compose a complete answer using the same source context and user request.',
-      ...buildRepairInstructions(params.styleSignals).map((line) => `- ${line}`),
+      ...buildRepairInstructions(params.styleSignals, params.prompt).map((line) => `- ${line}`),
     ].filter(Boolean).join('\n\n')),
     ...(params.conversationHistory || []).filter(entry => entry.role === 'user' ||
       (!hasChatScratch(entry.content) && !isLegacyChatFallback(entry.content)))

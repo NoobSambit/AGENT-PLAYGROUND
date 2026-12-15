@@ -375,6 +375,22 @@ export type MemoryType =
   | 'tension_snapshot'
 export type MemoryOrigin = 'conversation' | 'tool' | 'manual' | 'system' | 'imported'
 
+export interface MemoryUserSpan {
+  messageId: string
+  start: number
+  end: number
+  text: string
+}
+
+export interface ScopedMemoryFact {
+  subject: string
+  attribute: string
+  scope: 'real' | 'hypothetical' | 'observation' | 'preference'
+  unit?: string
+  sources: MemoryUserSpan[]
+  supersededBy?: string
+}
+
 export interface MemoryRecord extends OutputQualityTrackedFields, SemanticMemoryFields {
   id: string
   agentId: string
@@ -387,7 +403,7 @@ export interface MemoryRecord extends OutputQualityTrackedFields, SemanticMemory
   timestamp: string // ISO timestamp
   origin: MemoryOrigin
   linkedMessageIds: string[]
-  metadata?: Record<string, unknown> // Additional metadata (e.g., message IDs, interaction types)
+  metadata?: Record<string, unknown> & { scopedFact?: ScopedMemoryFact }
   userId?: string // For multi-user support
   isActive: boolean // For soft delete functionality
 }
@@ -514,6 +530,7 @@ export interface MessageMetadata {
   reasoning?: string
   toolsUsed?: string[]
   memoryUsed?: number
+  memoryFactIds?: string[]
   model?: string
   provider?: string
   emotionSummary?: unknown

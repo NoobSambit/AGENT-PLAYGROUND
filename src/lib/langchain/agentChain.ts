@@ -7,9 +7,10 @@ import { KnowledgeService } from '@/lib/services/knowledgeService'
 import { collectiveIntelligenceService } from '@/lib/services/collectiveIntelligenceService'
 import { LearningService } from '@/lib/services/learningService'
 import { dreamService } from '@/lib/services/dreamService'
-import { AgentRecord, EmotionalProfile, EmotionalState } from '@/types/database'
-import { BaseMessage } from '@langchain/core/messages'
-import type { ChatTurnQualityReport } from '@/lib/services/outputQuality/chatTurnQuality'
+import { AgentRecord, EmotionalProfile, EmotionalState, MemoryRecord } from '@/types/database'
+import { BaseMessage, SystemMessage } from '@langchain/core/messages'
+import { formatScopedMemoryForChat } from '@/lib/services/scopedMemory'
+import { requestsSingleCheck, type ChatTurnQualityReport } from '@/lib/services/outputQuality/chatTurnQuality'
 import { LEGACY_AGENT_FALLBACK_REPLIES, type LLMFinality } from '@/lib/llm/finality'
 import { executionFailure, LLMRuntimeError, resolveLLMRuntime, type LLMCallReceipt } from '@/lib/llm/runtime'
 
@@ -27,6 +28,7 @@ export interface AgentResponse {
   reasoning?: string
   toolsUsed?: string[]
   memoryUsed?: number
+  memoryFactIds?: string[]
   personalityAnalyses?: TraitAnalysis[]
   qualityGate?: ChatTurnQualityReport
   execution?: LLMCallReceipt
@@ -39,6 +41,7 @@ interface AgentRuntimeOverrides {
   emotionalProfile?: EmotionalProfile
   emotionalState?: EmotionalState
   libraryContext?: string
+  scopedMemory?: { records: MemoryRecord[]; recall: boolean; remember: boolean }
 }
 
 function deriveTurnStyleDirectives(userInput?: string): string[] {
@@ -68,6 +71,13 @@ function deriveTurnStyleDirectives(userInput?: string): string[] {
   if (/\bstep by step\b/.test(text)) {
     directives.push('Use a clear ordered sequence of steps.')
   }
+
+  if (requestsSingleCheck(text)) {
+    directives.push('Give exactly one specific, observable check tied to the latest request. Answer in one short paragraph without headings, a list, or alternatives.')
+  }
+
+  const bullets = text.match(/\bexactly (\d+|one|two|three|four|five) (?:short )?bullets?\b/)
+  if (bullets) directives.push(`Reply with exactly ${bullets[1]} Markdown bullet points and no introduction or closing text.`)
 
   if (/\b(blunt|honest|real|raw|harsh|brutal|candid|frank|tough)\s+(?:feedback|criticism|critique|assessment|opinion|take|truth|answer)\b/i.test(text)) {
     directives.push('The user wants blunt feedback that costs them pride, not validation. Name the real problem first. Do not soften the diagnosis.')
@@ -135,7 +145,12 @@ export class AgentChain {
 
       // Refresh cross-turn memory cache so newly persisted memories are available immediately.
       this.memoryChain.clearCache()
-      const memoryMessages = await this.memoryChain.loadMemory()
+      const scoped = runtimeOverrides?.scopedMemory
+      const memoryMessages = scoped?.recall ? [] : await this.memoryChain.loadMemory()
+      const scopedContext = scoped && (scoped.recall || scoped.records.length)
+        ? formatScopedMemoryForChat(scoped.records)
+        : undefined
+      if (scopedContext) memoryMessages.unshift(new SystemMessage(scopedContext))
 
       // Create system prompt with agent personality and memory
       const systemPrompt = await this.createSystemPrompt(agent, memoryMessages, userInput, runtimeOverrides)
@@ -145,7 +160,7 @@ export class AgentChain {
         this.shouldUseTools(userInput) &&
         (!config.finalAnswer || this.isSummaryRequest(userInput) || this.isKeywordRequest(userInput))
       const result: AgentResponse = shouldUseTools
-        ? await this.useTools(userInput, agent, memoryMessages, config, { systemPrompt, conversationHistory })
+        ? await this.useTools(userInput, agent, memoryMessages, config, { systemPrompt, conversationHistory, scopedContext })
         : await this.generateDirectResponse(systemPrompt, conversationHistory, userInput, config)
 
       const personalityAnalyses = config.finalAnswer
@@ -156,7 +171,8 @@ export class AgentChain {
         ...result,
         reasoning: result.reasoning || '',
         toolsUsed: result.toolsUsed || [],
-        memoryUsed: memoryMessages.length,
+        memoryUsed: memoryMessages.length - Number(Boolean(scopedContext)) + (scoped?.records.length ?? 0),
+        memoryFactIds: scoped?.records.map(({ id }) => id),
         personalityAnalyses,
         ...(config.finalAnswer ? { sourcePrompt: systemPrompt } : {}),
       }
@@ -311,6 +327,9 @@ export class AgentChain {
       learningContext: [
         enhancementContext.learningContext,
         runtimeOverrides?.libraryContext,
+        runtimeOverrides?.scopedMemory?.remember
+          ? 'Respond to the user’s request. The application supplies the Memory save status after the turn is accepted.'
+          : undefined,
         styleDirectives.length > 0
           ? `Explicit user style directives for this turn:\n${styleDirectives.map((directive, index) => `${index + 1}. ${directive}`).join('\n')}`
           : undefined,
@@ -414,7 +433,7 @@ export class AgentChain {
     agent: AgentRecord,
     memoryMessages: BaseMessage[],
     llmConfig: LLMConfig,
-    source: { systemPrompt: string; conversationHistory: Array<{ role: 'user' | 'assistant', content: string }> },
+    source: { systemPrompt: string; conversationHistory: Array<{ role: 'user' | 'assistant', content: string }>; scopedContext?: string },
   ): Promise<AgentResponse> {
     const toolsUsed: string[] = []
     let reasoning = 'Using LangChain tools for enhanced response...'
@@ -431,6 +450,7 @@ export class AgentChain {
       if (wantsSummary || (!llmConfig.finalAnswer && input.length > 150)) {
         summary = await this.toolExecutor.summarize(summaryInput, {
           force: wantsSummary,
+          context: source.scopedContext,
           llmConfig: {
             ...llmConfig,
             onInvocation: (receipt, finality) => {
@@ -455,7 +475,7 @@ export class AgentChain {
               keywordExecution = receipt
               keywordFinality = finality
             },
-          })
+          }, source.scopedContext)
         : []
       if (keywords && keywords.length > 0) {
         toolsUsed.push('keyword_extractor')

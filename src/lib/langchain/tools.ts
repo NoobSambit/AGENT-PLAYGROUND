@@ -31,7 +31,7 @@ export class ToolExecutor {
   // SummarizerTool: Summarizes long text or conversations
   async summarize(
     text: string,
-    options?: { force?: boolean; llmConfig?: LLMConfig }
+    options?: { force?: boolean; llmConfig?: LLMConfig; context?: string }
   ): Promise<string | null> {
     try {
       const force = options?.force === true
@@ -45,7 +45,8 @@ ${text}
 
 Focus on the key points and main ideas.`
 
-      const response = await this.generateToolResponse('You are a helpful summarizer.', prompt, {
+      const system = ['You are a helpful summarizer.', options?.context].filter(Boolean).join('\n\n')
+      const response = await this.generateToolResponse(system, prompt, {
         ...(options?.llmConfig || {}),
         temperature: 0.3,
         maxTokens: 200
@@ -60,7 +61,7 @@ Focus on the key points and main ideas.`
   }
 
   // KeywordExtractorTool: Extracts key topics for memory indexing
-  async extractKeywords(text: string, llmConfig?: LLMConfig): Promise<string[]> {
+  async extractKeywords(text: string, llmConfig?: LLMConfig, context?: string): Promise<string[]> {
     try {
       const prompt = `Extract 5-8 key topics or keywords from the following text:
 
@@ -68,7 +69,8 @@ ${text}
 
 Return only the keywords as a comma-separated list. Focus on nouns, technical terms, and important concepts.`
 
-      const response = await this.generateToolResponse('You are a keyword extraction specialist.', prompt, {
+      const system = ['You are a keyword extraction specialist.', context].filter(Boolean).join('\n\n')
+      const response = await this.generateToolResponse(system, prompt, {
         ...(llmConfig || {}),
         temperature: 0.2,
         maxTokens: 100
