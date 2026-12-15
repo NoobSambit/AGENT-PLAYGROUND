@@ -213,8 +213,10 @@ export function MemoryConsole({
   }, [loadConsoleData, refreshToken])
 
   const selectedMemory = useMemo(
-    () => memories.find((memory) => memory.id === selectedMemoryId) || null,
-    [memories, selectedMemoryId]
+    () => memories.find((memory) => memory.id === selectedMemoryId)
+      || recallResults.find(({ memory }) => memory.id === selectedMemoryId)?.memory
+      || null,
+    [memories, recallResults, selectedMemoryId]
   )
 
   useEffect(() => setCopied(false), [selectedMemory?.id])
@@ -261,6 +263,7 @@ export function MemoryConsole({
       setDeletingMemoryId(memoryId)
       const response = await fetch(`/api/agents/${agentId}/memories/${memoryId}`, { method: 'DELETE' })
       if (!response.ok) throw new Error('Memory could not be scrubbed')
+      setRecallResults((results) => results.filter(({ memory }) => memory.id !== memoryId))
       await loadConsoleData(true)
       await onMemoryMutation?.()
     } catch (nextError) {
@@ -301,8 +304,8 @@ export function MemoryConsole({
         </div>
       </header>
 
-      <div className="grid gap-3 xl:h-[calc(100vh-232px)] xl:min-h-[680px] xl:grid-cols-[minmax(0,1fr)_minmax(400px,0.78fr)]">
-        <div className="flex min-h-0 flex-col gap-3">
+      <div className="grid grid-cols-1 gap-3 xl:h-[calc(100vh-232px)] xl:min-h-[680px] xl:grid-cols-[minmax(0,1fr)_minmax(400px,0.78fr)]">
+        <div className="flex min-h-0 min-w-0 flex-col gap-3">
           <section className={panelClass} aria-label="Memory filters">
             <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#263950] px-4 py-2.5">
               <div className="flex items-center gap-2"><Database className="h-4 w-4 text-[#b9addd]" aria-hidden="true" /><h2 className="text-xs font-semibold uppercase tracking-[0.12em] text-[#dce8f6]">Data query</h2></div>
@@ -351,7 +354,7 @@ export function MemoryConsole({
           </section>
         </div>
 
-        <div className="flex min-h-0 flex-col gap-3">
+        <div className="flex min-h-0 min-w-0 flex-col gap-3">
           <section className={cn(panelClass, 'flex h-[278px] shrink-0 flex-col')} aria-label="Semantic memory recall">
             <div className="flex items-center gap-2 border-b border-[#263950] px-4 py-2.5"><Network className="h-4 w-4 text-[#8ac9dc]" aria-hidden="true" /><h2 className="text-xs font-semibold uppercase tracking-[0.12em] text-[#dce8f6]">Semantic recall test</h2></div>
             <div className="border-b border-[#263950] p-3">
@@ -387,7 +390,7 @@ function MemoryIndexRow({ memory, index, selected, onSelect }: { memory: MemoryR
   const accent = typeAccent(memory.type)
   return (
     <li>
-      <button type="button" onClick={onSelect} aria-pressed={selected} className="group grid w-full grid-cols-[34px_minmax(0,1fr)_142px_18px] gap-3 px-4 py-3 text-left transition-colors hover:bg-[#101c2b] focus-visible:z-10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[#b9addd]" style={selected ? { backgroundColor: `${accent}0d`, boxShadow: `inset 3px 0 0 ${accent}` } : undefined}>
+      <button type="button" onClick={onSelect} aria-pressed={selected} className="group grid w-full grid-cols-[34px_minmax(0,1fr)_18px] gap-3 px-4 py-3 text-left transition-colors hover:bg-[#101c2b] focus-visible:z-10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[#b9addd] sm:grid-cols-[34px_minmax(0,1fr)_142px_18px]" style={selected ? { backgroundColor: `${accent}0d`, boxShadow: `inset 3px 0 0 ${accent}` } : undefined}>
         <span className="mt-1 grid h-7 w-7 place-items-center rounded-md border text-xs font-semibold" style={{ color: accent, borderColor: `${accent}66`, backgroundColor: `${accent}12` }}>{index + 1}</span>
         <span className="min-w-0">
           <span className="flex flex-wrap items-center gap-1.5"><span className="rounded-md border px-1.5 py-0.5 text-[9px] font-semibold uppercase tracking-[0.1em]" style={{ color: accent, borderColor: `${accent}55`, backgroundColor: `${accent}10` }}>{humanize(memory.type)}</span><span className="rounded-md border border-[#30445d] bg-[#101c2b] px-1.5 py-0.5 text-[9px] font-semibold uppercase tracking-[0.1em] text-[#9db0c7]">{humanize(memory.origin)}</span></span>
@@ -418,6 +421,10 @@ function MemoryInspector({ memory, graph, copied, onCopy, onDelete, deleting }: 
   const evidenceCount = memory.evidenceRefs?.length || 0
   const sourceCount = memory.sourceRefs?.length || 0
   const qualityLabel = memory.qualityStatus ? humanize(memory.qualityStatus) : 'Not validated'
+  const fact = memory.metadata?.scopedFact
+  const lineage = fact?.supersededBy
+    ? [{ label: 'Superseded by', id: fact.supersededBy }]
+    : (memory.supersedes ?? []).map((id) => ({ label: 'Supersedes', id }))
 
   return <section className={cn(panelClass, 'flex min-h-0 flex-1 flex-col')} aria-label="Selected memory inspector">
     <header className="flex flex-wrap items-center justify-between gap-2 border-b border-[#263950] px-4 py-2.5"><div className="flex min-w-0 items-center gap-2"><BrainCircuit className="h-4 w-4" style={{ color: accent }} aria-hidden="true" /><h2 className="text-xs font-semibold uppercase tracking-[0.12em] text-[#dce8f6]">Memory inspector</h2></div><div className="flex items-center gap-1.5"><button type="button" onClick={onCopy} className="inline-flex min-h-7 items-center gap-1.5 rounded-md border border-[#30445d] bg-[#101c2b] px-2 text-[10px] font-semibold text-[#b8c8da] hover:text-[#edf3fb] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#b9addd]" aria-label="Copy selected memory reference">{copied ? <Check className="h-3.5 w-3.5 text-[#91d4ae]" aria-hidden="true" /> : <Copy className="h-3.5 w-3.5" aria-hidden="true" />}{copied ? 'Copied' : 'Copy ref'}</button><button type="button" onClick={onDelete} disabled={deleting} className="inline-flex min-h-7 items-center gap-1.5 rounded-md border border-[#e38b8c]/55 bg-[#e38b8c]/10 px-2 text-[10px] font-semibold text-[#f0a6b4] hover:bg-[#e38b8c]/20 disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#e38b8c]"><Trash2 className="h-3.5 w-3.5" aria-hidden="true" />{deleting ? 'Scrubbing…' : 'Scrub'}</button></div></header>
@@ -425,7 +432,32 @@ function MemoryInspector({ memory, graph, copied, onCopy, onDelete, deleting }: 
       <section className={quietPanelClass}><div className="p-3"><div className="flex flex-wrap items-center gap-1.5"><span className="rounded-md border px-1.5 py-0.5 text-[9px] font-semibold uppercase tracking-[0.1em]" style={{ color: accent, borderColor: `${accent}55`, backgroundColor: `${accent}10` }}>{humanize(memory.type)}</span><span className="rounded-md border border-[#30445d] bg-[#0c1726] px-1.5 py-0.5 text-[9px] font-semibold uppercase tracking-[0.1em] text-[#9db0c7]">{humanize(memory.origin)}</span></div><h3 className="mt-2 text-sm font-semibold leading-5 text-[#edf3fb]">{memory.summary}</h3><p className="mt-1 text-[11px] text-[#8da0b7]">Created {formatDateTime(memory.timestamp)}</p></div></section>
       <div className="grid grid-cols-2 gap-2"><InspectorField label="Confidence" value={confidenceLabel(memory.confidence)} tone="#8ac9dc" /><InspectorField label="Impact" value={`${memory.importance}/10`} tone="#e7bb70" /><InspectorField label="References" value={`${memoryReferenceCount(memory)} preserved`} tone="#b9addd" /><InspectorField label="Quality" value={qualityLabel} tone={memory.qualityStatus === 'passed' ? '#91d4ae' : '#b8c8da'} /></div>
       <section className={quietPanelClass}><h3 className="border-b border-[#263950] px-3 py-2 text-xs font-semibold text-[#dce8f6]">Canonical summary</h3><p className="px-3 py-2.5 text-xs leading-5 text-[#c3d0df]">{memory.canonicalValue || memory.summary}</p></section>
-      <section className={quietPanelClass}><h3 className="border-b border-[#263950] px-3 py-2 text-xs font-semibold text-[#dce8f6]">Source excerpt</h3><p className="max-h-32 overflow-y-auto whitespace-pre-wrap px-3 py-2.5 text-xs leading-5 text-[#c3d0df]">{memory.content}</p></section>
+      {fact && (
+        <section className={quietPanelClass} aria-label="Fact provenance">
+          <div className="grid grid-cols-2 gap-2 p-2">
+            <InspectorField label="Subject" value={fact.subject} />
+            <InspectorField label="Attribute" value={humanize(fact.attribute)} />
+            <InspectorField label="Scope" value={fact.supersededBy ? `${humanize(fact.scope)} (superseded)` : humanize(fact.scope)} />
+            {fact.unit && <InspectorField label="Unit" value={fact.unit} />}
+          </div>
+          <dl className="space-y-1 px-3 pb-3 text-xs leading-5 text-[#c3d0df]">
+            {fact.sources.map((source) => (
+              <div key={`${source.messageId}:${source.start}`}>
+                <dt>User message</dt>
+                <dd className="break-all font-mono text-[11px]">{source.messageId}</dd>
+                <dd className="whitespace-pre-wrap">{source.text}</dd>
+              </div>
+            ))}
+            {lineage.map(({ label, id }) => (
+              <div key={id}>
+                <dt>{label}</dt>
+                <dd className="break-all font-mono text-[11px]">{id}</dd>
+              </div>
+            ))}
+          </dl>
+        </section>
+      )}
+      {!fact && <section className={quietPanelClass}><h3 className="border-b border-[#263950] px-3 py-2 text-xs font-semibold text-[#dce8f6]">Source excerpt</h3><p className="max-h-32 overflow-y-auto whitespace-pre-wrap px-3 py-2.5 text-xs leading-5 text-[#c3d0df]">{memory.content}</p></section>}
       {memory.context && <section className={quietPanelClass}><h3 className="border-b border-[#263950] px-3 py-2 text-xs font-semibold text-[#dce8f6]">Recorded context</h3><p className="px-3 py-2.5 text-xs leading-5 text-[#c3d0df]">{memory.context}</p></section>}
       <div className="grid grid-cols-2 gap-2"><InspectorField label="Origin" value={humanize(memory.origin)} /><InspectorField label="Last confirmed" value={formatDate(memory.lastConfirmedAt)} /><InspectorField label="Messages" value={`${memory.linkedMessageIds.length} linked`} /><InspectorField label="Sources" value={`${sourceCount} preserved`} /></div>
       {memory.canonicalKey && <section><p className={eyebrowClass}>Canonical key</p><p className="mt-1 text-xs font-medium text-[#cbd8e6]">{humanize(memory.canonicalKey)}</p></section>}

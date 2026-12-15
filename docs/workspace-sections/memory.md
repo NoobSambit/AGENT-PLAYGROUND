@@ -15,7 +15,7 @@ The Memory tab is the operator console for stored memory rows and their graph su
 
 1. Open the Memory tab.
 2. `MemoryConsole` requests `GET /api/agents/[id]/memories` and `GET /api/agents/[id]/memories/stats`.
-3. The user filters the memory list or selects a memory to inspect full details.
+3. Select a stored claim to see its subject, attribute, scope, source excerpts, message IDs, and correction references. The previous value remains in the index with its superseded status.
 4. The user can submit a recall query through `POST /api/agents/[id]/memories/recall`.
 5. The user can delete a memory through `DELETE /api/agents/[id]/memories/[memoryId]`.
 6. The UI refreshes list, stats, and graph summary after mutations.
@@ -49,8 +49,8 @@ The Memory tab is the operator console for stored memory rows and their graph su
   - `200` with `{ stats: MemoryStatsSummary }`.
 - `POST /api/agents/[id]/memories/recall`
   - body `{ query: string, limit?: number }`
-  - `200` with `{ results: MemoryRecallResult[] }`
-  - `400` when `query` is blank.
+  - `200` with `{ results: MemoryRecallResult[], facts: MemoryRecord[] }`. Scoped facts are also ranked first in `results`.
+  - `400` for a blank query or a limit outside 1 to 50.
 - `DELETE /api/agents/[id]/memories/[memoryId]`
   - `200` with `{ success: true }`
   - `404` if the memory is missing or belongs to another agent.
