@@ -1293,7 +1293,8 @@ function LibraryItemDetailPanel({
   }
 
   const item = detail.item
-  const promptEligible = Boolean(item.payload.contextPolicy?.allowPromptUse && item.status === 'validated')
+  const promptEligible = detail.promptEligible
+  const accepted = item.acceptedAt || detail.validations.some(event => event.verdict === 'accept' && event.actorType === 'user')
 
   return (
     <article className={cn(panelClass, 'min-h-[420px] p-5')}>
@@ -1314,9 +1315,9 @@ function LibraryItemDetailPanel({
       </div>
 
       <div className="mt-5 grid gap-3 sm:grid-cols-3">
-        <DetailMetric label="Quality" value={labelize(item.qualityStatus)} />
+        <DetailMetric label="Human acceptance" value={accepted ? 'Accepted' : 'Unrecorded'} />
+        <DetailMetric label="Automated quality" value={labelize(item.qualityStatus)} />
         <DetailMetric label="Usage" value={`${item.usageCount} event${item.usageCount === 1 ? '' : 's'}`} />
-        <DetailMetric label="Updated" value={formatDate(item.updatedAt)} />
       </div>
 
       <section className="mt-6 border-t border-border/60 pt-5">
@@ -1519,6 +1520,11 @@ function LibraryEvidencePanel({
 }
 
 function SourceTrail({ detail }: { detail: LibraryItemDetailResponse | null }) {
+  useEffect(() => {
+    const hash = window.location.hash.slice(1)
+    if (hash.startsWith('library-source-')) document.getElementById(hash)?.scrollIntoView({ block: 'center' })
+  }, [detail?.item.id])
+
   return (
     <section>
       <div className="flex items-center gap-2">
@@ -1530,7 +1536,7 @@ function SourceTrail({ detail }: { detail: LibraryItemDetailResponse | null }) {
       ) : (
         <div className="mt-3 space-y-3">
           {detail.sources.map((source) => (
-            <div key={source.id} className="border-t border-border/60 pt-3 first:border-t-0 first:pt-0">
+            <div key={source.id} id={`library-source-${source.id}`} className="border-t border-border/60 pt-3 first:border-t-0 first:pt-0 target:rounded-sm target:ring-2 target:ring-primary">
               <div className="flex flex-wrap items-center gap-2">
                 <span className="rounded-sm border border-border/60 px-2 py-1 text-xs text-muted-foreground">{labelize(source.sourceType)}</span>
                 <span className="break-all text-xs text-muted-foreground">{source.sourceId}</span>
@@ -1736,6 +1742,8 @@ function UsageTrail({ detail }: { detail: LibraryItemDetailResponse | null }) {
                 <span className="text-xs text-muted-foreground">{formatDateTime(event.usedAt)}</span>
               </div>
               {event.query && <p className="mt-1 break-words text-sm leading-6 text-muted-foreground">{event.query}</p>}
+              {event.payload.kind === 'citation' && <p className="mt-1 text-xs text-muted-foreground">Cited in answer</p>}
+              {event.payload.kind === 'supplied_context' && <p className="mt-1 text-xs text-muted-foreground">Supplied context</p>}
               <div className="mt-1 text-xs text-muted-foreground">Relevance {formatPercent(event.relevanceScore)}</div>
             </div>
           ))}

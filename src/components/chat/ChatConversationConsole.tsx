@@ -247,7 +247,10 @@ export function ChatConversationConsole({
 
   const contextRows: InspectorRow[] = [
     { label: 'Memories used', value: memoryUsed === undefined ? 'not recorded' : String(memoryUsed), tone: memoryUsed === undefined ? 'muted' : 'aqua' },
-    { label: 'Library sources', value: metadata ? `${libraryItems.length} ${metadata.libraryContextStatus || 'not recorded'}` : 'not recorded', tone: metadata?.libraryContextStatus === 'loaded' ? 'mint' : metadata ? 'muted' : 'muted' },
+    { label: 'Library sources retrieved', value: metadata ? String(libraryItems.length) : 'not recorded', tone: libraryItems.length ? 'mint' : 'muted' },
+    ...(metadata?.libraryAnswerStatus ? [{
+      label: 'Library answer', value: metadata.libraryAnswerStatus === 'supported' ? 'Source cited' : 'Could not verify', tone: 'muted' as const,
+    }] : []),
     { label: 'Tools invoked', value: metadata ? String(asStringArray(metadata.toolsUsed).length) : 'not recorded', tone: metadata ? 'aqua' : 'muted' },
     { label: 'Runtime', value: selectedMessage ? runtimeLabel(metadata) : 'not recorded', tone: metadata?.execution?.executed ? 'aqua' : 'muted' },
   ]
@@ -416,7 +419,7 @@ export function ChatConversationConsole({
           </InspectorPanel>
           <InspectorPanel title="Context packet" icon={Brain} tone="peach">
             <InspectorRows rows={contextRows} />
-            {metadata?.libraryContextItems?.length ? <details className="border-t border-[#563e35] px-3.5 py-2.5"><summary className="cursor-pointer text-[11px] font-medium text-[#f2c19f]">Inspect {metadata.libraryContextItems.length} library source{metadata.libraryContextItems.length === 1 ? '' : 's'}</summary><div className="mt-2"><LibraryInfluenceTrace metadata={metadata} compact /></div></details> : null}
+            {metadata?.libraryContextItems?.length ? <details className="border-t border-[#563e35] px-3.5 py-2.5"><summary className="cursor-pointer text-[11px] font-medium text-[#f2c19f]">Inspect {metadata.libraryContextItems.length} library source{metadata.libraryContextItems.length === 1 ? '' : 's'}</summary><div className="mt-2"><LibraryInfluenceTrace metadata={metadata} agentId={agent.id} compact /></div></details> : null}
           </InspectorPanel>
           <InspectorPanel title="Domain updates" icon={FileCheck2} tone="rose">
             <InspectorRows rows={outcomeRows} />

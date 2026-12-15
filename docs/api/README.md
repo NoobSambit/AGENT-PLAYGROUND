@@ -48,6 +48,8 @@ These cover roster reads, creation, updates, and deletion. `AgentService` owns t
 - reasoning metadata
 - tools and memory usage
 
+For a source-bound Library turn, `agentMessage.metadata.libraryPromptSources` records the item, source, and source-reference row IDs supplied to each generation, tool, or repair request. `libraryCitations` links the accepted answer to its exact source. An abstention has `libraryAnswerStatus: 'abstained'` and an empty citation list.
+
 ### Memory
 
 - `GET /api/agents/[id]/memories`

@@ -99,11 +99,14 @@ The assistant message may include:
 - `model`
 - `provider`
 - `responseQuality`
+- `libraryContextItemIds`, `libraryPromptSources`, `libraryCitations`, and `libraryAnswerStatus` for inspecting Library retrieval, provider inputs, and source-bound answers
 - `emotionSummary`
 - `emotionEvents`
 - `dreamImpression`
 
 That metadata is the inspectable record of what the model did and what the post-processing pipeline changed.
+
+A request to verify an approved Library claim uses a source-only prompt, including in tool and repair calls. The final answer quotes an eligible claim that the provider identified by its exact item and source IDs, or says it cannot verify the claim. A retirement or dispute makes the claim ineligible for a new answer. Earlier answers retain their source links.
 
 ## Memory Behavior
 

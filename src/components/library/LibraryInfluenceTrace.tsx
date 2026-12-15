@@ -1,9 +1,11 @@
 import { Library } from 'lucide-react'
-import type { LibraryConsumerMetadata, LibraryInfluenceTraceItem } from '@/types/database'
+import type { LibraryConsumerMetadata, LibraryInfluenceTraceItem, LibraryPromptSource } from '@/types/database'
+import { libraryItemHref } from '@/lib/libraryLinks'
 
 interface LibraryInfluenceTraceProps {
   metadata?: LibraryConsumerMetadata | Record<string, unknown> | null
   compact?: boolean
+  agentId?: string
 }
 
 function getItems(metadata: LibraryInfluenceTraceProps['metadata']): LibraryInfluenceTraceItem[] {
@@ -24,12 +26,15 @@ function truncate(value: string | undefined, maxChars: number) {
   return `${normalized.slice(0, Math.max(0, maxChars - 3)).trim()}...`
 }
 
-export function LibraryInfluenceTrace({ metadata, compact = false }: LibraryInfluenceTraceProps) {
+export function LibraryInfluenceTrace({ metadata, compact = false, agentId }: LibraryInfluenceTraceProps) {
   const status = metadata?.libraryContextStatus
   const items = getItems(metadata)
   const itemIds = getItemIds(metadata)
   const error = typeof metadata?.libraryContextError === 'string' ? metadata.libraryContextError : undefined
   const recordedAt = typeof metadata?.libraryUsageRecordedAt === 'string' ? metadata.libraryUsageRecordedAt : undefined
+  const promptSources: LibraryConsumerMetadata['libraryPromptSources'] = Array.isArray(metadata?.libraryPromptSources)
+    ? metadata.libraryPromptSources : undefined
+  const citations: LibraryPromptSource[] = Array.isArray(metadata?.libraryCitations) ? metadata.libraryCitations : []
 
   if (!status || (status === 'skipped' && itemIds.length === 0 && !error)) {
     return null
@@ -49,20 +54,30 @@ export function LibraryInfluenceTrace({ metadata, compact = false }: LibraryInfl
 
       {items.length > 0 ? (
         <div className="mt-2 space-y-2">
-          {items.slice(0, compact ? 2 : 4).map((item) => (
-            <div key={item.id} className="rounded-sm border border-border/20 bg-background/30 p-2">
-              <div className="flex items-center justify-between gap-2">
-                <div className="truncate font-semibold text-foreground">{item.title}</div>
-                <div className="shrink-0 text-[9px] uppercase tracking-wider">
-                  conf {Math.round(item.confidence * 100)}% · rel {Math.round(item.relevanceScore * 100)}%
+          {items.slice(0, compact ? 2 : 4).map((item) => {
+            const citation = citations.find(source => source.itemId === item.id)
+            const supplied = promptSources?.filter(call => call.sources.some(source => source.itemId === item.id))
+            return (
+              <div key={item.id} className="rounded-sm border border-border/20 bg-background/30 p-2">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="truncate font-semibold text-foreground">{item.title}</div>
+                  <div className="shrink-0 text-[9px] uppercase tracking-wider">
+                    conf {Math.round(item.confidence * 100)}% · rel {Math.round(item.relevanceScore * 100)}%
+                  </div>
+                </div>
+                <div className="mt-1 leading-5">{truncate(item.claim, compact ? 160 : 220)}</div>
+                {supplied && <div className="mt-1">{supplied.length ? `Supplied to ${supplied.map(({ stage }) => stage).join(', ')}` : 'Retrieved'}{citation && ' · Cited in answer'}</div>}
+                <div className="mt-1 leading-5 text-muted-foreground/80">
+                  Source: {citation && agentId ? (
+                    <a className="underline focus-visible:outline focus-visible:outline-2" href={libraryItemHref(agentId, item.id, citation.sourceRefId)}>
+                      {item.source.sourceTitle || item.source.sourceId}
+                    </a>
+                  ) : item.source.sourceTitle || `${item.source.sourceType}:${item.source.sourceId}`}
+                  {' · '}{truncate(item.source.evidenceSummary, compact ? 140 : 220)}
                 </div>
               </div>
-              <div className="mt-1 leading-5">{truncate(item.claim, compact ? 160 : 220)}</div>
-              <div className="mt-1 leading-5 text-muted-foreground/80">
-                Source: {item.source.sourceTitle || `${item.source.sourceType}:${item.source.sourceId}`} · {truncate(item.source.evidenceSummary, compact ? 140 : 220)}
-              </div>
-            </div>
-          ))}
+            )
+          })}
         </div>
       ) : itemIds.length > 0 ? (
         <div className="mt-2 leading-5">Items: {itemIds.slice(0, compact ? 3 : 6).join(', ')}</div>

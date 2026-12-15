@@ -373,7 +373,7 @@ function TimelineEventRow({
         <span className="min-w-0">
           <span className="flex flex-wrap items-center gap-2">
             <SourceBadge type={event.type} />
-            {event.qualityStatus && <span className="text-[10px] font-semibold uppercase tracking-[0.08em]" style={{ color: quality.color }}>{formatSourceName(event.qualityStatus)}</span>}
+            {event.qualityStatus && <span className="text-[10px] font-semibold uppercase tracking-[0.08em]" style={{ color: quality.color }}>{typeof event.detail.humanAcceptance === 'boolean' ? 'Automated quality · ' : ''}{formatSourceName(event.qualityStatus)}</span>}
           </span>
           <span className="mt-1.5 block truncate text-sm font-semibold text-[#e7eef8]">{event.title}</span>
           <span className="mt-1 block line-clamp-1 text-xs leading-5 text-[#aebed0]">{event.summary}</span>
@@ -434,7 +434,9 @@ function ReferenceList({ title, refs }: { title: string; refs: TimelineSourceRef
         <div className="divide-y divide-[#263950]">
           {refs.slice(0, 6).map((ref) => (
             <div key={`${ref.type}:${ref.id}:${ref.label}`} className="px-3 py-2 text-[11px]">
-              <p className="truncate font-medium text-[#cdd9e7]">{ref.label}</p>
+              {ref.href?.startsWith('/agents/') ? (
+                <a href={ref.href} className="block truncate font-medium text-[#cdd9e7] underline focus-visible:outline focus-visible:outline-2">{ref.label}</a>
+              ) : <p className="truncate font-medium text-[#cdd9e7]">{ref.label}</p>}
               <p className="mt-0.5 truncate text-[#8295ad]">{formatSourceName(ref.type)} record</p>
             </div>
           ))}
@@ -470,7 +472,7 @@ function getDownstreamEffects(event: TimelineEventV2) {
   if (typeof event.detail.promptEligible === 'boolean') {
     effects.push({ label: `Prompt eligible: ${event.detail.promptEligible ? 'yes' : 'no'}`, tone: event.detail.promptEligible ? '#91d4ae' : '#e38b8c' })
   }
-  if (event.qualityStatus && event.qualityStatus !== 'passed') {
+  if (event.qualityStatus && event.qualityStatus !== 'passed' && typeof event.detail.humanAcceptance !== 'boolean') {
     effects.push({ label: `Quality status: ${formatSourceName(event.qualityStatus)}`, tone: '#e7bb70' })
   }
   return effects.slice(0, 4)
@@ -522,7 +524,7 @@ function EventInspector({ event }: { event: TimelineEventV2 | null }) {
           <div className="flex gap-3 p-3.5">
             <span className="grid h-10 w-10 shrink-0 place-items-center rounded-md border" style={{ color: config.accent, borderColor: `${config.accent}55`, backgroundColor: `${config.accent}12` }}><EventIcon type={event.type} className="h-5 w-5" /></span>
             <div className="min-w-0">
-              <div className="flex flex-wrap items-center gap-1.5"><SourceBadge type={event.type} />{event.qualityStatus && <span className="rounded-md border px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-[0.08em]" style={{ color: quality.color, borderColor: `${quality.color}55`, backgroundColor: `${quality.color}10` }}>{formatSourceName(event.qualityStatus)}</span>}</div>
+              <div className="flex flex-wrap items-center gap-1.5"><SourceBadge type={event.type} />{event.qualityStatus && <span className="rounded-md border px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-[0.08em]" style={{ color: quality.color, borderColor: `${quality.color}55`, backgroundColor: `${quality.color}10` }}>{typeof event.detail.humanAcceptance === 'boolean' ? 'Automated quality · ' : ''}{formatSourceName(event.qualityStatus)}</span>}</div>
               <h3 className="mt-2 text-sm font-semibold leading-5 text-[#edf3fb]">{event.title}</h3>
               <p className="mt-1 text-[11px] text-[#8fa1b8]">{formatDay(event.timestamp)} · {formatTime(event.timestamp)}</p>
             </div>
@@ -546,7 +548,9 @@ function EventInspector({ event }: { event: TimelineEventV2 | null }) {
 
         <div className="grid grid-cols-2 gap-2">
           <div className={quietPanelClass}><p className="px-3 pt-2 text-[10px] font-semibold uppercase tracking-[0.12em] text-[#8da0b7]">Importance</p><p className="px-3 pb-2.5 pt-1 text-sm font-semibold text-[#e7bb70]">{event.importance}/10</p></div>
-          <div className={quietPanelClass}><p className="px-3 pt-2 text-[10px] font-semibold uppercase tracking-[0.12em] text-[#8da0b7]">Quality</p><p className="px-3 pb-2.5 pt-1 text-sm font-semibold" style={{ color: quality.color }}>{event.qualityScore ?? formatSourceName(event.qualityStatus || 'Unknown')}</p></div>
+          {typeof event.detail.humanAcceptance === 'boolean'
+            ? <div className={quietPanelClass}><p className="px-3 pt-2 text-[10px] font-semibold uppercase tracking-[0.12em] text-[#8da0b7]">Human acceptance</p><p className="px-3 pb-2.5 pt-1 text-sm font-semibold text-[#dce8f6]">{event.detail.humanAcceptance ? 'Accepted' : 'Unrecorded'}</p></div>
+            : <div className={quietPanelClass}><p className="px-3 pt-2 text-[10px] font-semibold uppercase tracking-[0.12em] text-[#8da0b7]">Quality</p><p className="px-3 pb-2.5 pt-1 text-sm font-semibold" style={{ color: quality.color }}>{event.qualityScore ?? formatSourceName(event.qualityStatus || 'Unknown')}</p></div>}
         </div>
 
         <section className={quietPanelClass}>

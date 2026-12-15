@@ -36,6 +36,7 @@ Factual recall uses agent-scoped user statements from Memory. Chat supplies the 
 - A failed turn returns `success: false`, its `turnId`, failure stage, machine-readable code, safe error text, retryability, and the saved user message when available.
 - `409` identifies an absent tag, in-progress turn, or conflicting reuse of a turn key. `502` identifies an invocation or a final-answer failure. `503` identifies unavailable model inventory or a retryable commit failure.
 - `GET /api/messages?agentId=<id>` returns the stored turn state in `metadata.chatTurn`. An accepted assistant message also has `metadata.execution` and `metadata.responseQuality`.
+- For Library verification requests, the context inspector links a supported answer to the exact source. It shows stages that received each retrieved item and reports when the answer could not be verified. A retired item can still open from a historical answer.
 
 ## 6. Data model mapping
 

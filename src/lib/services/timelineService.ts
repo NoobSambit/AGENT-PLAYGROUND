@@ -15,6 +15,8 @@ import { MentorshipRepository } from '@/lib/repositories/mentorshipRepository'
 import { KnowledgeRepository } from '@/lib/repositories/knowledgeRepository'
 import { BroadcastRepository } from '@/lib/repositories/broadcastRepository'
 import { LibraryRepository } from '@/lib/repositories/libraryRepository'
+import { isLibraryPromptEligible } from '@/lib/services/libraryService'
+import { libraryItemHref } from '@/lib/libraryLinks'
 import type { LibraryItemDetail, LibraryValidation } from '@/types/database'
 import type {
   AgentRecord,
@@ -207,11 +209,12 @@ function formatValidationVerdict(verdict: string) {
   return verdict.replaceAll('_', ' ')
 }
 
-function librarySourceRefs(detail: LibraryItemDetail) {
+function librarySourceRefs(agentId: string, detail: LibraryItemDetail) {
   return detail.sources.slice(0, 8).map((source) => ({
     type: source.sourceType,
     id: source.sourceId,
     label: source.sourceTitle || `${source.sourceType} source`,
+    href: libraryItemHref(agentId, detail.item.id, source.id),
   }))
 }
 
@@ -227,6 +230,10 @@ function libraryValidationTitle(validation: LibraryValidation) {
 }
 
 function libraryEvents(agent: AgentRecord, details: LibraryItemDetail[], broadcasts: Awaited<ReturnType<typeof BroadcastRepository.listRecent>>): TimelineEventV2[] {
+  const itemState = (detail: LibraryItemDetail) => ({
+    humanAcceptance: Boolean(detail.item.acceptedAt || detail.validations.some(({ verdict, actorType }) => verdict === 'accept' && actorType === 'user')),
+    promptEligible: isLibraryPromptEligible(detail.item),
+  })
   const itemEvents = details.map((detail) => makeEvent({
     id: `library-item:${detail.item.id}`,
     agentId: agent.id,
@@ -245,7 +252,7 @@ function libraryEvents(agent: AgentRecord, details: LibraryItemDetail[], broadca
       { id: detail.item.agentId || agent.id, name: detail.item.createdByName || agent.name, role: detail.item.scope === 'network' ? 'network subject' : 'subject' },
     ],
     evidenceRefs: detail.sources.map((source) => source.sourceId),
-    sourceRefs: librarySourceRefs(detail),
+    sourceRefs: librarySourceRefs(agent.id, detail),
     relatedRefs: [
       ...(detail.item.mergedIntoItemId ? [{ type: 'library_items', id: detail.item.mergedIntoItemId, label: 'Merged into' }] : []),
       ...(detail.item.supersedesItemId ? [{ type: 'library_items', id: detail.item.supersedesItemId, label: 'Superseded by' }] : []),
@@ -253,7 +260,7 @@ function libraryEvents(agent: AgentRecord, details: LibraryItemDetail[], broadca
     detail: {
       confidence: detail.item.confidence,
       visibility: detail.item.visibility,
-      promptEligible: detail.item.payload.contextPolicy?.allowPromptUse !== false && detail.item.status === 'validated',
+      ...itemState(detail),
       usageCount: detail.item.usageCount,
     },
   }))
@@ -278,12 +285,13 @@ function libraryEvents(agent: AgentRecord, details: LibraryItemDetail[], broadca
         { id: validation.agentId || validation.actorName || validation.actorType, name: validation.actorName, role: validation.actorType },
       ],
       evidenceRefs: [detail.item.id, ...detail.sources.map((source) => source.sourceId).slice(0, 5)],
-      sourceRefs: librarySourceRefs(detail),
-      relatedRefs: [{ type: 'library_items', id: detail.item.id, label: 'Library item' }],
+      sourceRefs: librarySourceRefs(agent.id, detail),
+      relatedRefs: [{ type: 'library_items', id: detail.item.id, label: 'Library item', href: libraryItemHref(agent.id, detail.item.id) }],
       detail: {
         confidenceDelta: validation.confidenceDelta,
         itemTitle: detail.item.title,
         itemStatus: detail.item.status,
+        ...itemState(detail),
         payload: validation.payload,
       },
     })))
@@ -304,7 +312,10 @@ function libraryEvents(agent: AgentRecord, details: LibraryItemDetail[], broadca
       status: 'broadcast',
       themes: ['library', 'broadcast', 'collective', broadcast.topic],
       participants: [{ id: broadcast.agentId, name: broadcast.agentName, role: 'broadcaster' }],
-      relatedRefs: broadcast.knowledgeId ? [{ type: 'library_items', id: broadcast.knowledgeId, label: 'Broadcast Library item' }] : [],
+      relatedRefs: broadcast.knowledgeId ? [{
+        type: 'library_items', id: broadcast.knowledgeId, label: 'Broadcast Library item',
+        href: libraryItemHref(agent.id, broadcast.knowledgeId),
+      }] : [],
       detail: { reach: broadcast.reach, endorsements: broadcast.endorsements },
     }))
 

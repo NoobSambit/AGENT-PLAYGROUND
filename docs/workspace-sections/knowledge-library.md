@@ -29,7 +29,7 @@ The Knowledge Library tab is the agent-scoped review workspace for reusable know
 10. Consumer workflows can request prompt-safe validated context through `POST /api/agents/[id]/library/context`.
 11. Consumers that use a context packet can record cheap usage events through `POST /api/agents/[id]/library/usage`.
 12. Collective Intelligence can broadcast validated network Library items and write support/dispute decisions into the item validation history.
-13. Timeline displays Library item lifecycle events, validation decisions, source refs, and Library-backed Collective broadcasts in the Knowledge source.
+13. Timeline displays Library item lifecycle events, validation decisions, source links, and Library-backed Collective broadcasts in the Knowledge source. Library and Timeline show human acceptance, automated quality, and prompt eligibility independently. Manual acceptance can leave automated quality pending.
 
 ## 4. Backend workflow/pipeline
 
@@ -52,14 +52,14 @@ The Knowledge Library tab is the agent-scoped review workspace for reusable know
 - `POST /api/agents/[id]/library/context`
   - body fields: optional `query`, `limit`, `maxChars`, `minConfidence`, `category`, `sourceType`, `scope`
   - defaults: `limit=3`, `maxChars=1200`, `minConfidence=0.55`, validated items only
-  - returns `LibraryContextPacket` with bounded `items`, `itemIds`, `promptText`, source evidence summaries, and no raw private payloads
+  - returns `LibraryContextPacket` with bounded `items`, `itemIds`, `promptText`, and exact source IDs and excerpts. Scoped queries require meaningful overlap before confidence ranking. A private item is visible to its owning agent.
   - internal retrieval failures return a non-blocking `status='failed'` packet after the agent is validated
 - `POST /api/agents/[id]/library/usage`
   - body fields: `itemIds`, `consumerFeature`, optional `consumerSourceId`, `query`, and either `relevanceScores` or `items: [{ itemId, relevanceScore }]`
   - records usage events only for accessible prompt-eligible validated items
   - updates `usageCount` and `lastUsedAt` on recorded items
 - `GET /api/agents/[id]/library/items/[itemId]`
-  - returns one `LibraryItemDetailResponse`
+  - returns one `LibraryItemDetailResponse` with `promptEligible` alongside lifecycle and automated quality
   - returns `404` when the item does not exist or is not accessible to the agent
 - `POST /api/agents/[id]/library/items/[itemId]/actions`
   - actions: `accept`, `reject`, `endorse`, `dispute`, `resolve`, `retire`, `merge`, `supersede`
@@ -148,7 +148,8 @@ The Knowledge Library tab is the agent-scoped review workspace for reusable know
 - Keep SQL and transaction boundaries in `LibraryRepository`.
 - Add new source producers by writing Library items/sources directly instead of routing through `/api/knowledge`.
 - Phase 2 producers write review-only candidates from high-signal completed outputs. Current producers include Challenge, Arena, Profile, Relationships, Creative publish, and Journal save. Creative drafts, ordinary journal thoughts, ordinary chat turns, every dream, and every memory row are intentionally not automatic producers.
-- Phase 3B/3C consumers can request small validated context packets before useful model calls. Current consumers are Chat, Creative Studio, Journal, Profile, Challenge Lab, Arena, and relationship synthesis provenance. They keep Library context lower priority than direct run evidence, continue when retrieval fails or returns no context, record usage only after the prompt block is used, and surface `libraryContextStatus`, `libraryContextItemIds`, `libraryContextError`, `libraryUsageRecordedAt`, and compact source-backed influence traces in existing inspector panels. Local-model prompt budgets stay intentionally small: single-agent consumers use short per-packet character caps, while Challenge Lab and Arena combine participant Library blocks under one bounded prompt addition.
+- Chat, Creative Studio, Journal, Profile, Challenge Lab, Arena, and relationship synthesis can request small context packets. For a request that asks Chat to verify a Library claim, only eligible matching claims can establish the answer. The inspector shows which item and source IDs were retrieved, supplied for generation, tools, or repair, and cited in the final answer.
+- Chat labels ordinary usage as supplied context. A source-bound answer writes cited usage only for its exact claim and source, linked to the accepted assistant message. Retirement excludes the claim from new source-bound answers while preserving the historical answer and its usage.
 - Preserve `legacy_unvalidated` for backfilled records until Phase 2 revalidation or source-specific promotion work exists.
 
 ## 13. Code references
