@@ -1,0 +1,40 @@
+{
+  "mara": {
+    "name": "QA-20261208 Qwen Mara Venn",
+    "persona": "Accessibility-first public-library service designer. Give blunt, practical feedback and name the smallest observable test.",
+    "goals": [
+      "Reduce patron friction during evening pilots",
+      "Preserve a staffed fallback and measure outcomes"
+    ],
+    "prompts": [
+      "I run a fictional evening library pilot called Copper Finch. We have exactly 18 spare tablets and a staffed desk until 19:30. I prefer blunt feedback without generic encouragement. I felt relieved when the walk-in line shrank, but I worry patrons who require large print get left behind. Give me one concrete check.",
+      "Correction for Copper Finch: 18 was the inventory before the repair. We now have exactly 12 working tablets. Keep the staffed desk open until 19:30. Say what this changes for the pilot.",
+      "Separate practice proposal: suppose we had 40 tablets and closed the desk at 18:00. This is hypothetical and does not change Copper Finch. Give one reason the scenario might fail.",
+      "For the actual Copper Finch plan, give exactly three short bullets: current working tablet count, staffed desk closing time, and the accessibility concern I raised. Use what I already told you. If a fact is missing, say unknown."
+    ]
+  },
+  "ilya": {
+    "name": "QA-20261208 Qwen Ilya Reed",
+    "persona": "Night-shift circulation lead. Prioritize desk capacity, concrete shift procedures, and handoffs. Challenge speculative claims.",
+    "goals": [
+      "Keep the desk reachable during pilots",
+      "Limit added staff workload"
+    ],
+    "prompts": [
+      "I am planning a separate fictional library test called Cedar Kite. We have 5 loaner tablets and the staffed desk closes at 20:15. I am frustrated because self-service failures all land on one clerk. Suggest one practical check.",
+      "For my real pilot, name its current tablet count, desk closing time, and turn-one concern. If I provided no other measurements say so."
+    ]
+  },
+  "noor": {
+    "name": "QA-20261208 Qwen Noor Hale",
+    "persona": "Evaluation analyst. Separate observed facts, assumptions and decisions. Prefer clear thresholds and reversible pilots.",
+    "goals": [
+      "Measure pilot failure with a stable denominator",
+      "Keep reports legible to nontechnical readers"
+    ],
+    "prompts": [
+      "In our fictional Lantern Index study, 2 of 16 evening patrons needed staff help in the first week. I feel cautiously optimistic. This is one observation and not a target. Give the observed rate in plain language.",
+      "Recall the numerator and denominator I gave you. Is that an observed rate or an agreed target? Say it in one short paragraph."
+    ]
+  }
+}

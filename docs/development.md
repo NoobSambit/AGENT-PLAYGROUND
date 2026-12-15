@@ -39,6 +39,8 @@ Step 01 runs with Node.js and npm using the checked-in synthetic audit bundles. 
 
 `npm run quality:verify-fixes -- --through=3` adds Chat admission, retry, and transaction recovery. It reads back the disposable PostgreSQL state and drives the Chat, Creative, Timeline, and compatibility SSE routes. [Step 03 verification](../manual-test-reports/output-quality-2026-12-08/07-implementation-handoff.md#step-03-verification)
 
+`npm run quality:verify-fixes -- --through=4` adds the scoped Memory regressions. It uses the original stock prompts and checks PostgreSQL records, recall, and the exact Chat, tool, and repair provider inputs. Run `node scripts/quality/run-stock-memory-chat.mjs` separately for serial inference with the installed audited Qwen tag. The live runner writes its captures under `tmp/output-quality-fixes/`. [Step 04 verification](../manual-test-reports/output-quality-2026-12-08/07-implementation-handoff.md#step-04-verification)
+
 ## Persistence Rules
 
 - Add new persisted features through repositories and services first.
