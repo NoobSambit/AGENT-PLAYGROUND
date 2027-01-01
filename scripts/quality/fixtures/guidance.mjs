@@ -98,8 +98,15 @@ export function consumer(fixture, id) {
     const { session, artifacts } = await api(path)
     const artifact = artifacts.find(a => a.id === session.finalArtifactId)
     console.log('Creative', session.id, session.status, artifact.id, artifact.content, session.failureReason)
+    console.log('Creative grade', session.latestEvaluation.overallScore,
+      Object.entries(session.latestEvaluation.dimensions).map(([name, dimension]) => [name, dimension.score]))
     assert.equal(session.status, 'ready')
     for (const request of requests.slice(start)) {
+      const prompt = request.messages.map(m => m.content).join('\n')
+      if (prompt.includes('strict creative editor')) assert.match(prompt, /integer score from 0 to 100/)
+      assert.match(prompt, /poem in stanzas/)
+      assert.match(prompt, /80-220 words/)
+      assert.doesNotMatch(prompt, /Glass Elevator/)
       assert.equal(request.think, false)
       assert.equal(request.options.num_ctx, 8192)
     }
