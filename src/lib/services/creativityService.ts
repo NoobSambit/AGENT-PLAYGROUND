@@ -1,3 +1,4 @@
+import { briefEvidence, evidencePrompt, evidenceRefs, fieldNoteGuidance, groundEvaluation } from './briefEvidence'
 import { profileGuidance, dreamGuidance } from './promptGuidance'
 import { desc, eq } from 'drizzle-orm'
 import { buildMessageRenderData } from '@/lib/chat/rendering'
@@ -7,7 +8,7 @@ import { memories } from '@/lib/db/schema'
 import { isUsableChatMessage, withoutRejectedChatSources } from '@/lib/services/chatHistory'
 import { MessageRepository } from '@/lib/repositories/messageRepository'
 import type { LLMProviderInfo } from '@/lib/llmConfig'
-import { contextSize, generationTimeout } from '@/lib/llm/attempt'
+import { generationBudget } from '@/lib/llm/attempt'
 import { generateText } from '@/lib/llm/provider'
 import { resolveProviderInfoModel } from '@/lib/llm/runtime'
 import { CreativeStudioRepository } from '@/lib/repositories/creativeStudioRepository'
@@ -71,7 +72,7 @@ import {
 
 const DAILY_LIMIT = 20
 const RATE_WINDOW_MS = 24 * 60 * 60 * 1000
-const CREATIVE_PROMPT_VERSION = 'phase1-creative-contract-v1'
+const CREATIVE_PROMPT_VERSION = 'phase1-creative-contract-v2'
 const CREATIVE_VALIDATOR_VERSION = 'phase1-creative-validator-v1'
 
 const CREATIVE_FORMATS: CreativeFormat[] = ['story', 'poem', 'song', 'dialogue', 'essay']
@@ -94,9 +95,14 @@ const LENGTH_WORD_RANGE: Record<CreativeLength, { min: number; max: number }> = 
   long: { min: 350, max: 900 },
 }
 
+function creativeLengthTarget(brief: CreativeBrief) {
+  const { min, max } = LENGTH_WORD_RANGE[brief.length]
+  return `Length target: ${brief.length} (${min}-${max} words)`
+}
+
 const FORMAT_GUIDANCE: Record<CreativeFormat, string> = {
   story: 'Write a complete short narrative with a clear emotional turn and concrete imagery.',
-  poem: 'Write a poem with deliberate line breaks, strong image choices, and a memorable closing line.',
+  poem: 'Write a poem in stanzas with deliberate line breaks and a recurring sensory image. Turn persona and profile instructions into actions the speaker takes. Preserve the specific object or evidence through imagery. Avoid quoting directions or writing a checklist. End on a memorable line.',
   song: 'Write structured lyrics with a strong hook and at least one repeated phrase or chorus.',
   dialogue: 'Write a scene driven by spoken exchange, subtext, and character contrast.',
   essay: 'Write a reflective creative essay with a clear throughline and vivid specificity.',
@@ -313,6 +319,8 @@ function deriveToneFromEmotion(emotion?: EmotionType | null): CreativeTone {
   }
 }
 
+type CreativeBriefInput = Partial<Omit<CreativeBrief, 'tone' | 'unsupportedTone'>> & { tone?: string }
+
 interface BootstrapPayload {
   agent: Pick<AgentRecord, 'id' | 'name' | 'creativeWorks'>
   formats: CreativeFormat[]
@@ -415,7 +423,7 @@ class CreativityService {
     }
   }
 
-  normalizeBrief(agent: AgentRecord, input: Partial<CreativeBrief> & { rawPrompt?: string }): CreativeBrief {
+  normalizeBrief(agent: AgentRecord, input: CreativeBriefInput): CreativeBrief {
     const rawPrompt = input.rawPrompt?.trim() || ''
     const inferredIntent = input.intent?.trim() || rawPrompt
     const dominantEmotion = emotionalService.getDominantEmotion(agent.emotionalState, agent.emotionalProfile)
@@ -437,6 +445,8 @@ class CreativityService {
       intent: toSentenceCase(inferredIntent),
       audience,
       tone,
+      ...(typeof input.tone === 'string' && !isCreativeTone(input.tone)
+        ? { unsupportedTone: input.tone.slice(0, 80) } : {}),
       length,
       mustInclude,
       avoid,
@@ -447,7 +457,7 @@ class CreativityService {
 
   async createSession(
     agentId: string,
-    input: Partial<CreativeBrief> & { rawPrompt?: string }
+    input: CreativeBriefInput
   ): Promise<CreativeSession> {
     const agent = await AgentService.getAgentById(agentId)
     if (!agent) {
@@ -533,6 +543,8 @@ class CreativityService {
       minConfidence: 0.6,
       category: 'creative_style',
     })
+    const { intent, mustInclude, referenceNotes } = existing.normalizedBrief
+    contextPacket.evidence = await briefEvidence(agentId, [intent, ...mustInclude, referenceNotes].join(' '), false, libraryContext.packet?.items)
     const draftSources = creativeSources(contextPacket, contextPacket.selectedSignals)
     const { sourceRefs } = draftSources
     const generatingSession: CreativeSession = {
@@ -571,8 +583,8 @@ class CreativityService {
       : ''
     const draftResponse = await generateText({
       providerInfo,
-      temperature: 0.95,
-      ...creativeBudget(providerInfo, 2200),
+      temperature: fieldNoteGuidance(existing.normalizedBrief) ? 0.35 : 0.95,
+      ...generationBudget(providerInfo, 2200),
       messages: [
         { role: 'system', content: this.buildGeneratorSystemPrompt(agent, existing.normalizedBrief, contextPacket) },
         { role: 'user', content: this.buildDraftPrompt(existing.normalizedBrief, contextPacket, libraryContext.promptBlock) + dreamCue },
@@ -625,6 +637,7 @@ class CreativityService {
     let evaluation = draftResult.validation.pass
       ? await this.evaluateArtifact(agent, existing.normalizedBrief, contextPacket, finalArtifact, providerInfo)
       : this.createBlockedEvaluation(finalArtifact.validation)
+    evaluation = groundEvaluation(evaluation, contextPacket.evidence, finalArtifact)
     await CreativeStudioRepository.savePipelineEvent({
       id: generateId('creative_event'),
       sessionId,
@@ -656,8 +669,8 @@ class CreativityService {
       const revisionSignals = contextPacket.selectedSignals.slice(0, 6)
       const revisionResponse = await generateText({
         providerInfo,
-        temperature: 0.85,
-        ...creativeBudget(providerInfo, 2200),
+        temperature: fieldNoteGuidance(existing.normalizedBrief) ? 0.3 : 0.85,
+        ...generationBudget(providerInfo, 2200),
         messages: [
           { role: 'system', content: this.buildGeneratorSystemPrompt(agent, existing.normalizedBrief, contextPacket) },
           {
@@ -691,6 +704,7 @@ class CreativityService {
         providerInfo
       )
         : this.createBlockedEvaluation(repairedArtifact.validation)
+      evaluation = groundEvaluation(evaluation, contextPacket.evidence, repairedArtifact)
       const evaluatedRepairArtifact = await CreativeStudioRepository.updateArtifact(repairedArtifact.id, {
         ...repairedArtifact,
         evaluation,
@@ -761,7 +775,7 @@ class CreativityService {
       qualityStatus: gate.qualityStatus,
       repairCount: finalArtifact.repairCount ?? 0,
       promptVersion: CREATIVE_PROMPT_VERSION,
-      failureReason: gate.pass ? undefined : [evaluation.evaluatorSummary, ...gate.blockerReasons].filter(Boolean).join(' | '),
+      failureReason: gate.pass ? undefined : [...(evaluation.grounding?.issues || []), evaluation.evaluatorSummary, ...gate.blockerReasons].filter(Boolean).join(' | '),
       draftArtifactId: draftResult.artifact.id,
       finalArtifactId: finalArtifact.id,
       ...libraryContextMetadata(libraryContext),
@@ -1166,7 +1180,7 @@ class CreativityService {
       signals.push({
         id: `message-${message.id}`,
         sourceType: 'message',
-        label: `Recent message ${index + 1}`,
+        label: `Historical ${message.type === 'user' ? 'user request' : 'assistant assertion'} ${index + 1}`,
         snippet: summarizeText(message.content, 180),
         reason: 'Recent language helps the piece sound current and agent-specific.',
         weight: 0.82 - index * 0.08,
@@ -1178,7 +1192,7 @@ class CreativityService {
       signals.push({
         id: `memory-${memory.id}`,
         sourceType: 'memory',
-        label: `Memory ${index + 1}`,
+        label: `Historical memory ${index + 1}`,
         snippet: summarizeText(memory.summary || memory.content, 180),
         reason: 'High-salience memory adds concrete continuity and specificity.',
         weight: 0.85 - index * 0.06,
@@ -1280,7 +1294,8 @@ class CreativityService {
       `Voice directives: ${contextPacket.voiceDirectives.join(' | ')}`,
       ...(!contextPacket.psychologicalDirectives.length ? ['Maintain internal coherence and curiosity.'] : []),
       `Prompt version: ${CREATIVE_PROMPT_VERSION}`,
-      'Valid example: {"title":"The Glass Elevator Remembers","summary":"A tense ascent turns into a confession about ambition and fear.","content":"The elevator kept its own weather...","themes":["ambition","pressure"],"inspiration":"Drawn from recent product urgency and lingering dream imagery."}',
+      creativeLengthTarget(brief),
+      fieldNoteGuidance(brief) || (brief.format === 'poem' ? FORMAT_GUIDANCE.poem : 'Valid example: {"title":"The Glass Elevator Remembers","summary":"A tense ascent turns into a confession about ambition and fear.","content":"The elevator kept its own weather...","themes":["ambition","pressure"],"inspiration":"Drawn from recent product urgency and lingering dream imagery."}'),
       'Invalid example: ```json {"title":"Title: Launch","summary":"{\\"summary\\":\\"...\\"}","content":"**Content:** wrapper text"} ```',
       'Return JSON only with keys: title, summary, content, themes, inspiration.',
       'The content field must contain markdown-safe prose only. No HTML. No code fences.',
@@ -1290,19 +1305,17 @@ class CreativityService {
   }
 
   private buildDraftPrompt(brief: CreativeBrief, contextPacket: CreativeContextPacket, libraryPromptBlock?: string): string {
-    const wordRange = LENGTH_WORD_RANGE[brief.length]
-
     return [
-      FORMAT_GUIDANCE[brief.format],
+      ...(!fieldNoteGuidance(brief) && brief.format !== 'poem' ? [FORMAT_GUIDANCE[brief.format]] : []),
       `Creative intent: ${brief.intent}`,
       `Audience: ${brief.audience}`,
       `Tone target: ${brief.tone}`,
-      `Length target: ${brief.length} (${wordRange.min}-${wordRange.max} words)`,
       brief.mustInclude.length > 0 ? `Must include: ${brief.mustInclude.join(', ')}` : 'Must include: none beyond the brief.',
       brief.avoid.length > 0 ? `Avoid: ${brief.avoid.join(', ')}` : 'Avoid: generic filler and vague abstractions.',
       brief.referenceNotes ? `Reference notes: ${brief.referenceNotes}` : 'Reference notes: none.',
       `Selected context signals:\n${contextPacket.selectedSignals.map((signal) => `- ${signal.label}: ${signal.snippet} (${signal.reason})`).join('\n')}`,
       libraryPromptBlock,
+      evidencePrompt(brief, contextPacket.evidence),
     ].join('\n\n')
   }
 
@@ -1314,11 +1327,13 @@ class CreativityService {
     libraryPromptBlock?: string
   ): string {
     return [
-      'Revise the draft using the evaluator feedback. Keep the strongest ideas, but repair weak areas.',
-      `Original brief: ${brief.intent}`,
+      fieldNoteGuidance(brief)
+        ? 'Revise the draft from the supported facts. Discard off-brief imagery and replace unsupported claims.'
+        : 'Revise the draft using the evaluator feedback. Keep the strongest ideas, but repair weak areas.',
+      evidencePrompt(brief, evaluation.grounding?.evidence),
       `Repair instructions: ${evaluation.repairInstructions.join(' | ')}`,
       `Weaknesses: ${evaluation.weaknesses.join(' | ')}`,
-      `Context signals to preserve:\n${revisionSignals.map((signal) => `- ${signal.label}: ${signal.snippet}`).join('\n')}`,
+      `Historical context for voice only:\n${revisionSignals.map((signal) => `- ${signal.label}: ${signal.snippet}`).join('\n')}`,
       libraryPromptBlock,
       `Current draft title: ${artifact.title}`,
       `Current draft content:\n${artifact.content}`,
@@ -1425,24 +1440,30 @@ class CreativityService {
       const response = await generateText({
         providerInfo,
         temperature: 0.2,
-        ...creativeBudget(providerInfo, 1200),
+        ...generationBudget(providerInfo, 1200),
         messages: [
           {
             role: 'system',
             content: [
               'You are a strict creative editor.',
+              ...(fieldNoteGuidance(brief) ? [
+                'Judge format fidelity as a practical staff handoff in plain prose. Essay is the storage category. Title and summary are required metadata. Emotion is optional background. Evaluate the effective tone in relation to the audience.',
+                fieldNoteGuidance(brief),
+              ] : []),
               'Evaluate the artifact against the requested brief and return JSON only.',
               'Use keys: pass, overallScore, dimensions, strengths, weaknesses, repairInstructions, evaluatorSummary.',
               'dimensions must include formatFidelity, originality, voiceConsistency, emotionalCoherence, specificity, readability.',
-              'Each dimension must have score and rationale.',
+              'Each dimension must have an integer score from 0 to 100 and a rationale. Use the rounded mean for overallScore. Pass only when the mean is at least 80 and every dimension is at least 70. Explain any failed criterion in the summary.',
             ].join('\n'),
           },
           {
             role: 'user',
             content: [
               `Agent persona: ${agent.persona}`,
-              `Brief intent: ${brief.intent}`,
-              `Tone: ${brief.tone}, length: ${brief.length}, audience: ${brief.audience}`,
+              evidencePrompt(brief, contextPacket.evidence),
+              creativeLengthTarget(brief),
+              `Actual body length: ${artifact.wordCount} words`,
+              brief.format === 'poem' ? FORMAT_GUIDANCE.poem : '',
               `Dominant emotion: ${contextPacket.dominantEmotion || 'none'}`,
               `Signals used: ${contextPacket.selectedSignals.slice(0, 6).map((signal) => `${signal.label}: ${signal.snippet}`).join(' | ')}`,
               `Artifact title: ${artifact.title}`,
@@ -1468,7 +1489,7 @@ class CreativityService {
         ] as CreativeRubricDimension[]).reduce((accumulator, key) => {
           const dimension = parsed.dimensions?.[key]
           accumulator[key] = {
-            score: clamp(Math.round(dimension?.score || heuristic.dimensions[key].score)),
+            score: clamp(Math.round(dimension?.score ?? heuristic.dimensions[key].score)),
             rationale: dimension?.rationale?.trim() || heuristic.dimensions[key].rationale,
           }
           return accumulator
@@ -1487,7 +1508,8 @@ class CreativityService {
         ]
 
         return {
-          pass: Boolean(parsed.pass) && overallScore >= 80 && hardFailureFlags.length === 0,
+          pass: Boolean(parsed.pass) && overallScore >= 80 && hardFailureFlags.length === 0
+            && Object.values(mergedDimensions).every(dimension => dimension.score >= 70),
           overallScore,
           dimensions: mergedDimensions,
           hardFailureFlags,
@@ -1585,7 +1607,8 @@ class CreativityService {
     const hardFailureFlags = artifact.validation?.hardFailureFlags || []
 
     return {
-      pass: overallScore >= 80 && weaknesses.length <= 2 && !hasUntitledTitle && !leakedLabeledSections && hardFailureFlags.length === 0,
+      pass: overallScore >= 80 && Object.values(dimensions).every(dimension => dimension.score >= 70)
+        && weaknesses.length <= 2 && !hasUntitledTitle && !leakedLabeledSections && hardFailureFlags.length === 0,
       overallScore,
       dimensions,
       hardFailureFlags,
@@ -1831,6 +1854,7 @@ function creativeSources(packet: CreativeContextPacket, signals: CreativeContext
   const directives = packet.directives || []
   const promptGuidance = [...directives, ...signals.flatMap(signal => signal.guidance ? [signal.guidance] : [])]
   const sourceRefs = normalizeSourceRefs([
+    ...evidenceRefs(packet.evidence),
     ...signals,
     ...directives.map(block => block.kind === 'profile' ? {
       id: `profile-directives-${block.runId || block.profileId || 'unknown'}`,
@@ -1843,10 +1867,4 @@ function creativeSources(packet: CreativeContextPacket, signals: CreativeContext
     }),
   ])
   return { promptGuidance, sourceRefs }
-}
-
-function creativeBudget(provider: LLMProviderInfo, maxTokens: number) {
-  return provider.provider === 'ollama'
-    ? { maxTokens, context: contextSize(provider), timeoutMs: generationTimeout(maxTokens) }
-    : { maxTokens }
 }

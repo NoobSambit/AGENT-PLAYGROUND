@@ -136,7 +136,7 @@ export function extractScopedChatFacts(prompt: string, memories: MemoryRecord[])
   return facts
 }
 
-export function selectScopedChatFacts(query: string, memories: MemoryRecord[], limit = 8): MemoryRecord[] {
+export function selectScopedChatFacts(query: string, memories: MemoryRecord[], limit = 8, scope: 'auto' | 'current' = 'auto'): MemoryRecord[] {
   const subjects = projectSubjects(memories)
   const explicit = namedProject(query, subjects)
   const matching = subjects.filter((name) => mentioned(query, name))
@@ -154,6 +154,7 @@ export function selectScopedChatFacts(query: string, memories: MemoryRecord[], l
     }
     if (project ? fact.subject !== project : matching.length > 1 ? !matching.includes(fact.subject) : subjects.length !== 1) return false
     if (!project && matching.length === 0 && !attributes.includes(fact.attribute) && !RECALL.test(query)) return false
+    if (scope === 'current') return fact.scope === 'real' && !fact.supersededBy
     if (fact.supersededBy) return historical
     return fact.scope === 'hypothetical' ? hypothetical : !hypothetical || comparison
   })

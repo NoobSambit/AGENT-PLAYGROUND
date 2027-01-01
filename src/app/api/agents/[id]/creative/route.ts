@@ -76,7 +76,7 @@ export async function POST(
       format: body.format as Parameters<typeof creativityService.createSession>[1]['format'],
       intent: body.intent,
       audience: body.audience,
-      tone: body.tone as Parameters<typeof creativityService.createSession>[1]['tone'],
+      tone: body.tone,
       length: body.length as Parameters<typeof creativityService.createSession>[1]['length'],
       mustInclude: Array.isArray(body.mustInclude) ? body.mustInclude : body.mustInclude ? [body.mustInclude] : undefined,
       avoid: Array.isArray(body.avoid) ? body.avoid : body.avoid ? [body.avoid] : undefined,

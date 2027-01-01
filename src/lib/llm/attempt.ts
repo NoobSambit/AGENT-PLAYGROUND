@@ -32,6 +32,12 @@ export function generationTimeout(maxTokens: number) {
   return Math.min(240000, 45000 + 80 * maxTokens)
 }
 
+export function generationBudget(provider: Pick<LLMRequestRuntime, 'provider'>, maxTokens: number) {
+  return provider.provider === 'ollama'
+    ? { maxTokens, context: contextSize(provider), timeoutMs: generationTimeout(maxTokens) }
+    : { maxTokens }
+}
+
 export function stageGenerator(
   runtime: LLMRequestRuntime,
   attempt: GenerationAttempt,

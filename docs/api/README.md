@@ -94,6 +94,8 @@ The compatibility `POST /profile` route delegates to the run-based workflow. The
 
 ### Creative Studio
 
+Session creation returns the effective tone and records unsupported tone input. Creative and Journal details expose optional per-version `evaluation.grounding` with source IDs, values and issues. See the [API reference](../api-reference.md) for blocked transitions.
+
 - `GET|POST /api/agents/[id]/creative`
 - `GET /api/agents/[id]/creative/sessions/[sessionId]`
 - `POST /api/agents/[id]/creative/sessions/[sessionId]/generate`

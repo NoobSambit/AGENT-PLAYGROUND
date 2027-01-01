@@ -10,6 +10,7 @@ import {
 } from 'lucide-react'
 import { ChatMessageContent } from '@/components/chat/ChatMessageContent'
 import { PromptGuidanceTrace } from '@/components/PromptGuidanceTrace'
+import { BriefEvidenceTrace } from '@/components/BriefEvidenceTrace'
 import { LibraryInfluenceTrace } from '@/components/library/LibraryInfluenceTrace'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -822,6 +823,13 @@ export function CreativeStudio({ agentId, agentName }: CreativeStudioProps) {
                       {detail.session.qualityStatus || 'legacy'}
                     </span>
                   </div>
+                  <p className="text-xs [overflow-wrap:anywhere]">
+                    Effective tone · {detail.session.normalizedBrief.tone}
+                    {detail.session.normalizedBrief.unsupportedTone !== undefined && (
+                      <> · Requested tone &quot;{detail.session.normalizedBrief.unsupportedTone}&quot; is unsupported. Used the agent&apos;s emotional default.</>
+                    )}
+                  </p>
+                  <BriefEvidenceTrace grounding={selectedArtifact?.evaluation?.grounding} />
                   {detail.session.failureReason && (
                     <p className="text-[11px] text-muted-foreground leading-relaxed">{detail.session.failureReason}</p>
                   )}

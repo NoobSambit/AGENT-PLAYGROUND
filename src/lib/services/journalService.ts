@@ -1,3 +1,5 @@
+import { generationBudget } from '@/lib/llm/attempt'
+import { briefEvidence, evidencePrompt, evidenceRefs, groundEvaluation } from './briefEvidence'
 import { buildMessageRenderData } from '@/lib/chat/rendering'
 import { generateId } from '@/lib/db/utils'
 import { getPersistenceMode, readsFromPostgres, writesToFirestore, writesToPostgres } from '@/lib/db/persistence'
@@ -76,7 +78,7 @@ import {
 const DAILY_LIMIT = 12
 const RATE_WINDOW_MS = 24 * 60 * 60 * 1000
 const STALE_GENERATING_SESSION_MS = 3 * 60 * 1000
-const JOURNAL_PROMPT_VERSION = 'phase1-journal-contract-v1'
+const JOURNAL_PROMPT_VERSION = 'phase1-journal-contract-v2'
 const JOURNAL_VALIDATOR_VERSION = 'phase1-journal-validator-v1'
 const JOURNAL_EVALUATOR_HARD_FLAGS = new Set([
   'generic_assistant_phrasing',
@@ -268,9 +270,9 @@ function selectJournalMemories(
 
 function buildPriorityJournalEvidenceLines(signals: JournalContextSignal[]): string[] {
   const prioritized = signals.filter((signal) =>
-    signal.sourceType === 'message'
-    || signal.sourceType === 'memory'
+    signal.id === 'user-note'
     || signal.sourceType === 'goal'
+    || (signal.sourceType === 'memory' && !/\bbullets?\b/i.test(signal.snippet))
   )
 
   return prioritized
@@ -342,6 +344,9 @@ class JournalService {
     if (candidateEvaluation.pass !== currentBestEvaluation.pass) {
       return candidateEvaluation.pass
     }
+
+    const remaining = (candidateEvaluation.grounding?.issues.length || 0) - (currentBestEvaluation.grounding?.issues.length || 0)
+    if (remaining) return remaining < 0
 
     if (candidateEvaluation.overallScore !== currentBestEvaluation.overallScore) {
       return candidateEvaluation.overallScore > currentBestEvaluation.overallScore
@@ -509,12 +514,7 @@ class JournalService {
       throw new Error('Journal session not found')
     }
 
-    const contextSignals = await this.buildContextSignals(agent, existing.normalizedInput)
-    const contextPacket = {
-      selectedSignals: contextSignals,
-      dominantEmotion: emotionalService.getDominantEmotion(agent.emotionalState, agent.emotionalProfile),
-      summary: `${contextSignals.length} signals selected for ${TYPE_LABELS[existing.type].toLowerCase()}.`,
-    }
+    const candidates = await this.buildContextSignals(agent, existing.normalizedInput)
     let libraryContext = await requestLibraryConsumerContext({
       agentId,
       consumerFeature: 'journal',
@@ -522,7 +522,7 @@ class JournalService {
         TYPE_LABELS[existing.type],
         existing.normalizedInput.userNote,
         existing.normalizedInput.focus?.join(' '),
-        contextSignals.slice(0, 4).map((signal) => signal.snippet).join(' '),
+        candidates.slice(0, 4).map((signal) => signal.snippet).join(' '),
       ].filter(Boolean).join('\n'),
       limit: 2,
       maxChars: 700,
@@ -530,6 +530,16 @@ class JournalService {
       category: 'lesson',
     })
 
+    const evidence = await briefEvidence(agentId, existing.normalizedInput.userNote || '', true, libraryContext.packet?.items)
+    const contextSignals = evidence.required.length
+      ? candidates.filter(signal => signal.id === 'user-note' || ['persona', 'goal', 'emotion'].includes(signal.sourceType))
+      : candidates
+    const contextPacket: NonNullable<JournalSession['contextPacket']> = {
+      evidence,
+      selectedSignals: contextSignals,
+      dominantEmotion: emotionalService.getDominantEmotion(agent.emotionalState, agent.emotionalProfile),
+      summary: `${contextSignals.length} signals selected for ${TYPE_LABELS[existing.type].toLowerCase()}.`,
+    }
     let session: JournalSession = {
       ...existing,
       status: 'generating',
@@ -540,13 +550,7 @@ class JournalService {
       failureReason: undefined,
       rawModelOutput: undefined,
       validation: undefined,
-      sourceRefs: normalizeSourceRefs(contextSignals.map((signal) => ({
-        id: signal.id,
-        sourceType: signal.sourceType,
-        label: signal.label,
-        reason: signal.reason,
-        linkedEntityId: signal.linkedEntityId,
-      }))),
+      sourceRefs: normalizeSourceRefs([...evidenceRefs(contextPacket.evidence), ...contextSignals]),
       qualityStatus: 'pending',
       promptVersion: JOURNAL_PROMPT_VERSION,
       ...libraryContextMetadata(libraryContext),
@@ -589,8 +593,8 @@ class JournalService {
 
     const draftResponse = await generateText({
       providerInfo,
-      temperature: isLocalBaselineProvider(providerInfo) ? 0.45 : 0.85,
-      maxTokens: isLocalBaselineProvider(providerInfo) ? 1500 : 2200,
+      temperature: contextPacket.evidence?.required.length || isLocalBaselineProvider(providerInfo) ? 0.45 : 0.85,
+      ...generationBudget(providerInfo, isLocalBaselineProvider(providerInfo) ? 1500 : 2200),
       messages: [
         { role: 'system', content: this.buildGeneratorSystemPrompt(agent, session, voicePacket) },
         { role: 'user', content: this.buildDraftPrompt(session, contextPacket, voicePacket, libraryContext.promptBlock) },
@@ -639,6 +643,7 @@ class JournalService {
     let evaluation = draftResult.validation.pass
       ? await this.evaluateEntry(agent, session, finalEntry, providerInfo)
       : this.createBlockedEvaluation(finalEntry.validation)
+    evaluation = groundEvaluation(evaluation, contextPacket.evidence, finalEntry)
     finalEntry = await this.updateEntry({
       ...finalEntry,
       evaluation,
@@ -670,8 +675,8 @@ class JournalService {
     if (!draftResult.validation.pass || !evaluation.pass) {
       const repairResponse = await generateText({
         providerInfo,
-        temperature: isLocalBaselineProvider(providerInfo) ? 0.3 : 0.7,
-        maxTokens: isLocalBaselineProvider(providerInfo) ? 1500 : 2200,
+        temperature: contextPacket.evidence?.required.length || isLocalBaselineProvider(providerInfo) ? 0.3 : 0.7,
+        ...generationBudget(providerInfo, isLocalBaselineProvider(providerInfo) ? 1500 : 2200),
         messages: [
           { role: 'system', content: this.buildGeneratorSystemPrompt(agent, session, voicePacket) },
           { role: 'user', content: this.buildRepairPrompt(session, voicePacket, finalEntry, evaluation, libraryContext.promptBlock) },
@@ -691,6 +696,7 @@ class JournalService {
       evaluation = repairedResult.validation.pass
         ? await this.evaluateEntry(agent, session, finalEntry, providerInfo)
         : this.createBlockedEvaluation(finalEntry.validation)
+      evaluation = groundEvaluation(evaluation, contextPacket.evidence, finalEntry)
       finalEntry = await this.updateEntry({
         ...finalEntry,
         evaluation,
@@ -742,9 +748,9 @@ class JournalService {
         sourceEntryId: selectedEntry.id,
       })
       let deterministicEntry = await this.saveEntry(deterministicResult.entry)
-      const deterministicEvaluation = deterministicResult.validation.pass
+      const deterministicEvaluation = groundEvaluation(deterministicResult.validation.pass
         ? await this.evaluateEntry(agent, session, deterministicEntry, providerInfo)
-        : this.createBlockedEvaluation(deterministicEntry.validation)
+        : this.createBlockedEvaluation(deterministicEntry.validation), contextPacket.evidence, deterministicEntry)
       deterministicEntry = await this.updateEntry({
         ...deterministicEntry,
         evaluation: deterministicEvaluation,
@@ -802,7 +808,7 @@ class JournalService {
       qualityStatus: gate.qualityStatus,
       repairCount: selectedEntry.version > 1 ? 1 : 0,
       promptVersion: JOURNAL_PROMPT_VERSION,
-      failureReason: gate.pass ? undefined : [selectedEvaluation.evaluatorSummary, ...gate.blockerReasons].filter(Boolean).join(' | '),
+      failureReason: gate.pass ? undefined : [...(selectedEvaluation.grounding?.issues || []), selectedEvaluation.evaluatorSummary, ...gate.blockerReasons].filter(Boolean).join(' | '),
       ...libraryContextMetadata(libraryContext),
       updatedAt: new Date().toISOString(),
     }
@@ -1317,7 +1323,7 @@ class JournalService {
       signals.push({
         id: `memory-${memory.id}`,
         sourceType: 'memory',
-        label: `Memory ${index + 1}`,
+        label: `Historical memory ${index + 1}`,
         snippet: summarizeText(memory.summary || memory.content, 180),
         reason: 'Concrete memory improves grounding and specificity.',
         weight: baseWeight - index * 0.04,
@@ -1329,7 +1335,7 @@ class JournalService {
       signals.push({
         id: `user-message-${message.id}`,
         sourceType: 'message',
-        label: `Recent prompt ${index + 1}`,
+        label: `Historical user request ${index + 1}`,
         snippet: summarizeText(message.content, 180),
         reason: 'Recent user phrasing carries the sharpest concrete wording for internal tension.',
         weight: 0.87 - index * 0.05,
@@ -1341,7 +1347,7 @@ class JournalService {
       signals.push({
         id: `message-${message.id}`,
         sourceType: 'message',
-        label: `Recent reply ${index + 1}`,
+        label: `Historical assistant assertion ${index + 1}`,
         snippet: summarizeText(message.content, 180),
         reason: 'Recent replies provide live voice evidence.',
         weight: 0.68 - index * 0.05,
@@ -1451,11 +1457,13 @@ class JournalService {
       `Persona: ${voicePacket.personaSummary}`,
       `Goals: ${voicePacket.goals.join(' | ') || 'none'}`,
       `Linguistic baseline: ${voicePacket.linguisticProfileSummary}`,
-      `Psychological profile: ${voicePacket.psychologicalProfileSummary}`,
+      session.contextPacket?.evidence?.required.length
+        ? 'Use the current user facts. Keep referencedEntities empty and omit personality labels.'
+        : `Psychological profile: ${voicePacket.psychologicalProfileSummary}`,
       `Communication style: ${voicePacket.communicationStyleSummary}`,
       `Current emotional state: ${voicePacket.emotionalStateSummary}`,
       `Temperament: ${voicePacket.emotionalTemperamentSummary}`,
-      `Recent emotional history: ${voicePacket.recentEmotionalHistorySummary}`,
+      !session.contextPacket?.evidence?.required.length ? `Recent emotional history: ${voicePacket.recentEmotionalHistorySummary}` : '',
       voicePacket.communicationFingerprintSummary
         ? `Recent communication fingerprint: ${voicePacket.communicationFingerprintSummary}`
         : 'Recent communication fingerprint is thin. Lean on persona and linguistic baseline instead of inventing recent evidence.',
@@ -1469,7 +1477,7 @@ class JournalService {
       '- If a "referencedEntities" value does not appear in the context signals, do not include it.',
       '- It is better to write a shorter, honestly grounded reflection than a longer one full of fabricated details.',
       '',
-      'Valid example: {"title":"The Fear Is More Ordinary Than The Ambition","summary":"I can see the avoidance more clearly when I stop dressing it up as complexity.","content":"What I keep calling discernment is often fear of being seen in a rough draft...","insights":["Avoidance can imitate refinement."],"openQuestions":["What would I show someone if I stopped protecting the image of talent?"],"nextActions":["Write one rough paragraph tonight and keep it visible."],"gratitudes":["I can still name the pattern honestly."],"themes":["discipline","avoidance"],"referencedEntities":["late-night writing","blunt feedback"]}',
+      session.contextPacket?.evidence?.required.length ? '' : 'Valid example: {"title":"The Fear Is More Ordinary Than The Ambition","summary":"I can see the avoidance more clearly when I stop dressing it up as complexity.","content":"What I keep calling discernment is often fear of being seen in a rough draft...","insights":["Avoidance can imitate refinement."],"openQuestions":["What would I show someone if I stopped protecting the image of talent?"],"nextActions":["Write one rough paragraph tonight and keep it visible."],"gratitudes":["I can still name the pattern honestly."],"themes":["discipline","avoidance"],"referencedEntities":["late-night writing","blunt feedback"]}',
       'Invalid example (hallucination): {"title":"The Talk With Alex","content":"Alex and I had a breakthrough during our prototype review session...","referencedEntities":["Alex","prototype review"]} -- WRONG because Alex and prototype review are not in evidence.',
       'Invalid example (format): ```json {"title":"title:","summary":"{\\"summary\\":\\"...\\"}","content":"```json ..."} ```',
       'Return JSON only with keys: title, summary, content, insights, openQuestions, nextActions, gratitudes, themes, referencedEntities.',
@@ -1480,6 +1488,14 @@ class JournalService {
   }
 
   private buildDraftPrompt(session: JournalSession, contextPacket: NonNullable<JournalSession['contextPacket']>, voicePacket: JournalVoicePacket, libraryPromptBlock?: string) {
+    if (contextPacket.evidence?.required.length) {
+      return [
+        evidencePrompt(session.normalizedInput, contextPacket.evidence),
+        ...contextPacket.selectedSignals.map(signal => signal.label + ': ' + signal.snippet),
+        libraryPromptBlock,
+        'Write a private reflection on what I assumed, what changed and the exact action I will take. Identify what I will observe to check the action worked. Use referencedEntities: [].',
+      ].filter(Boolean).join('\n\n')
+    }
     const signals = contextPacket.selectedSignals
       .map((signal, index) => `${index + 1}. ${signal.label}: ${signal.snippet} (${signal.reason})`)
       .join('\n')
@@ -1489,7 +1505,7 @@ class JournalService {
 
     return [
       `Compose a ${TYPE_LABELS[session.type].toLowerCase()} journal entry.`,
-      session.normalizedInput.userNote ? `Optional user note: ${session.normalizedInput.userNote}` : 'No explicit user note was provided.',
+      session.normalizedInput.userNote ? `Current user request: ${session.normalizedInput.userNote}` : 'No explicit user note was provided.',
       session.normalizedInput.focus?.length ? `Focus chips: ${session.normalizedInput.focus.join(', ')}` : 'No focus chips selected.',
       `Selected context signals:\n${signals}`,
       libraryPromptBlock,
@@ -1508,6 +1524,7 @@ class JournalService {
       'Avoid vague abstractions like "authentic exploration" or "creative process" unless the selected signals themselves use that wording.',
       'Use referencedEntities: [] unless copying exact entity names from the selected signals or user note.',
       'Do not use project, prototype, client, meeting, colleague, review session, or brainstorming unless that exact word appears in the selected signals or user note.',
+      evidencePrompt(session.normalizedInput, contextPacket.evidence),
       'Keep the content body between 190 and 260 words. Before returning, check that content has at least 150 words.',
     ].join('\n\n')
   }
@@ -1520,6 +1537,14 @@ class JournalService {
     libraryPromptBlock?: string
   ) {
     const hardFlags = entry.validation?.hardFailureFlags || []
+    if (session.contextPacket?.evidence?.required.length) {
+      return [
+        'Rewrite from the current evidence. Remove unsupported assumptions even when repeated in the draft.',
+        this.buildDraftPrompt(session, session.contextPacket, voicePacket, libraryPromptBlock),
+        `Failed checks: ${[...hardFlags, ...evaluation.weaknesses, ...evaluation.repairInstructions].join(' | ')}`,
+        `Previous draft for comparison only: ${entry.content}`,
+      ].join('\n\n')
+    }
     const hasGroundingFailure = hardFlags.some((flag) =>
       flag.includes('hallucination') || flag.includes('entity')
     )
@@ -1569,6 +1594,7 @@ class JournalService {
 
     return [
       `Revise this ${TYPE_LABELS[session.type].toLowerCase()} entry so it passes the quality gate.`,
+      evidencePrompt(session.normalizedInput, session.contextPacket?.evidence),
       `Current title: ${entry.title}`,
       `Current summary: ${entry.summary}`,
       `Weaknesses: ${evaluation.weaknesses.join(' | ') || 'None provided'}`,
@@ -1664,13 +1690,7 @@ class JournalService {
     const content = normalizeWhitespace(String(parsed.content || ''))
     const summary = normalizeWhitespace(String(parsed.summary || '')) || summarizeText(content, 150)
     const title = normalizeWhitespace(String(parsed.title || '')) || (content ? fallbackTitle(params.session.type, content) : '')
-    const sourceRefs = normalizeSourceRefs((params.session.contextPacket?.selectedSignals || []).map((signal) => ({
-      id: signal.id,
-      sourceType: signal.sourceType,
-      label: signal.label,
-      reason: signal.reason,
-      linkedEntityId: signal.linkedEntityId,
-    })))
+    const sourceRefs = normalizeSourceRefs([...evidenceRefs(params.session.contextPacket?.evidence), ...(params.session.contextPacket?.selectedSignals || [])])
     const entry: JournalEntry = {
       ...createPendingTrackedFields({
         rawModelOutput: createRawModelOutput(params.llmResponse, {
@@ -1711,9 +1731,7 @@ class JournalService {
         userNote: params.session.normalizedInput.userNote,
         contextSummary: params.session.contextPacket?.summary,
       },
-      references: params.session.contextPacket?.selectedSignals
-        .map((signal) => signal.linkedEntityId)
-        .filter((value): value is string => Boolean(value)) || [],
+      references: [...new Set(sourceRefs.flatMap(ref => ref.linkedEntityId ? [ref.linkedEntityId] : []))],
       structured: {
         insights: normalizeStringList(parsed.insights),
         openQuestions: normalizeStringList(parsed.openQuestions),
@@ -1730,7 +1748,10 @@ class JournalService {
     const validation = this.validateEntryArtifact(entry, {
       parsedSuccessfully: hasParsedPayload,
       sourceRefs,
-      contextSignals: params.session.contextPacket?.selectedSignals || [],
+      contextSignals: [
+        ...(params.session.contextPacket?.selectedSignals || []),
+        ...(params.session.contextPacket?.evidence?.facts || []).map(f => ({ label: f.subject, snippet: f.value })),
+      ],
     })
 
     return {
@@ -1981,7 +2002,7 @@ class JournalService {
       const response = await generateText({
         providerInfo,
         temperature: 0.2,
-        maxTokens: 1400,
+        ...generationBudget(providerInfo, 1400),
         messages: [
           {
             role: 'system',
@@ -2002,7 +2023,7 @@ class JournalService {
             content: [
               `Agent persona: ${summarizeText(agent.persona, 260)}`,
               `Journal type: ${session.type}`,
-              `Compose input: ${JSON.stringify(session.normalizedInput)}`,
+              evidencePrompt(session.normalizedInput, session.contextPacket?.evidence),
               `Context summary: ${session.contextPacket?.summary || 'none'}`,
               `Selected signals: ${JSON.stringify((session.contextPacket?.selectedSignals || []).map((signal) => ({
                 label: signal.label,

@@ -10,6 +10,7 @@ import {
   Save,
 } from 'lucide-react'
 import { ChatMessageContent } from '@/components/chat/ChatMessageContent'
+import { BriefEvidenceTrace } from '@/components/BriefEvidenceTrace'
 import { LibraryInfluenceTrace } from '@/components/library/LibraryInfluenceTrace'
 import { Button } from '@/components/ui/button'
 import { buildLLMPreferenceHeaders } from '@/lib/llm/clientPreference'
@@ -790,6 +791,7 @@ export function JournalViewer({ agentId, agentName }: JournalViewerProps) {
                         <span className="bg-muted/30 px-2 py-1 rounded-sm">Version {finalEntry.version}</span>
                       </div>
                     </header>
+                    <BriefEvidenceTrace grounding={finalEntry.evaluation?.grounding} />
                     {canRenderEntry(finalEntry) ? (
                       <div className="prose prose-sm prose-invert max-w-none prose-p:leading-relaxed prose-p:text-muted-foreground/90 prose-p:text-base">
                         <ChatMessageContent content={finalEntry.content} blocks={finalEntry.render.blocks} />

@@ -68,3 +68,9 @@ Journal is now a private session-based workspace rather than a one-shot writer. 
 - provider missing or unavailable during generation
 - evaluator still failing after one repair pass
 - destructive cutover run without correct environment confirmation
+
+## Corrected facts in a reflection
+
+Draft, repair and evaluation use the same normalized compose request and current user facts. Historical requests do not set the format. A reflection on the inventory correction and large-print concern needs the corrected tablet count and a concrete change to access. The service checks the body again after each repair, including length repair. A missing source or unresolved conflict blocks Save even with a favorable evaluator. The stored evaluation keeps the issues for each version.
+
+Ollama uses the configured context, disabled thinking and a token-based timeout for these calls.

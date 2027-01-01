@@ -195,3 +195,9 @@ This is the expected local regression check for future Creative changes.
 Dream and Profile system directives are independent of the ten ranked context cards. Drafts record both sets. A revision records the directives and the six cards sent for revision. Final and published versions inherit the corresponding artifact snapshot. A saved Dream may appear as historical material after its active impression expires.
 
 For compatible briefs the generator asks for an image from active Dream guidance shown through an action. Inspect the actual words separately. Ollama draft, revision and editor calls use the configured context, disabled thinking and a bounded token-based deadline. Promotion assigns a new ID after copying quality fields so the earlier version remains available.
+
+### Factual field notes
+
+The service snapshots active real user facts for the requested project separately from voice, Dream and Profile guidance. It sends the normalized brief and that evidence to the draft writer, editor and revision writer. Historical assistant assertions cannot establish approval. A missing marker can be described as unverified.
+
+The service checks required tablet counts and desk closing times against the snapshot. Missing user sources, conflicting values and unsupported marker assertions block publication even when the editor gives a high score. The evaluation retains the score, rationale, conflicting text and repair instructions. These English checks cover the pilot vocabulary and leave unrelated imagery alone.

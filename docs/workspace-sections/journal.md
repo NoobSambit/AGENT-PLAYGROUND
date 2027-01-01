@@ -137,3 +137,5 @@ stateDiagram-v2
 - `src/lib/repositories/journalWorkspaceRepository.ts`
 - `src/components/journal/JournalViewer.tsx`
 - `src/lib/db/schema.ts`
+
+For a reflection grounded in corrected inventory, expand **Current sources** above the entry to inspect the user message IDs and values. Unresolved checks appear beside the draft and prevent saving.

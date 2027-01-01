@@ -1519,7 +1519,20 @@ export type CreativeRubricDimension =
   | 'specificity'
   | 'readability'
 
+export interface BriefEvidence {
+  required: string[]
+  facts: Array<{ attribute: string; subject: string; value: string; memoryId: string; messageId: string }>
+  marker?: { itemId: string; value: string }
+  allowBullets: boolean
+}
+
+export interface BriefGrounding {
+  evidence: BriefEvidence
+  issues: string[]
+}
+
 export interface CreativeBrief {
+  unsupportedTone?: string
   format: CreativeFormat
   intent: string
   audience: string
@@ -1543,6 +1556,7 @@ export interface CreativeContextSignal {
 }
 
 export interface CreativeContextPacket {
+  evidence?: BriefEvidence
   directives?: PromptGuidance[]
   dominantEmotion?: EmotionType | null
   emotionalSummary: string
@@ -1559,6 +1573,7 @@ export interface CreativeRubricScore {
 }
 
 export interface CreativeRubricEvaluation {
+  grounding?: BriefGrounding
   pass: boolean
   overallScore: number
   dimensions: Record<CreativeRubricDimension, CreativeRubricScore>
@@ -2017,6 +2032,7 @@ export interface JournalRubricScore {
 }
 
 export interface JournalQualityEvaluation {
+  grounding?: BriefGrounding
   pass: boolean
   overallScore: number
   dimensions: Record<JournalQualityDimension, JournalRubricScore>
@@ -2081,6 +2097,7 @@ export interface JournalSession extends LibraryCandidateProducerMetadata, Librar
   type: JournalEntryType
   normalizedInput: JournalComposeInput
   contextPacket?: {
+    evidence?: BriefEvidence
     selectedSignals: JournalContextSignal[]
     dominantEmotion?: EmotionType | null
     summary: string
