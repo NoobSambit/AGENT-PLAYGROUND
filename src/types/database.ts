@@ -523,6 +523,12 @@ export interface ChatPromptState {
   leaseExpiresAt?: string
 }
 
+export type PromptGuidance = { text: string } & (
+  | { kind: 'profile'; profileId?: string; runId?: string }
+  | ({ kind: 'impression' } & Pick<DreamImpression, 'sourceDreamId' | 'behaviorTilt' | 'expiresAt'>)
+  | { kind: 'history'; sourceDreamId: string }
+)
+
 export interface MessageMetadata extends LibraryConsumerMetadata {
   format?: 'plain-text-v1' | 'markdown-v1' | 'blocks-v1'
   render?: MessageRenderData
@@ -535,6 +541,7 @@ export interface MessageMetadata extends LibraryConsumerMetadata {
   provider?: string
   emotionSummary?: unknown
   emotionEvents?: unknown[]
+  promptGuidance?: Array<{ stage: LibraryPromptStage; blocks: PromptGuidance[] }>
   dreamImpression?: {
     sourceDreamId: string
     behaviorTilt: DreamBehaviorTilt
@@ -1073,6 +1080,7 @@ export interface UpdateAgentData {
   relationshipCount?: number
   creativeWorks?: number
   dreamCount?: number
+  activeDreamImpression?: DreamImpression | null
   journalCount?: number
   challengesCompleted?: number
   challengeWins?: number
@@ -1524,6 +1532,7 @@ export interface CreativeBrief {
 }
 
 export interface CreativeContextSignal {
+  guidance?: PromptGuidance
   id: string
   sourceType: CreativeContextSourceType
   label: string
@@ -1534,6 +1543,7 @@ export interface CreativeContextSignal {
 }
 
 export interface CreativeContextPacket {
+  directives?: PromptGuidance[]
   dominantEmotion?: EmotionType | null
   emotionalSummary: string
   voiceDirectives: string[]
@@ -1560,6 +1570,7 @@ export interface CreativeRubricEvaluation {
 }
 
 export interface CreativeArtifact {
+  promptGuidance?: PromptGuidance[]
   id: string
   agentId: string
   sessionId: string
@@ -1797,7 +1808,27 @@ export interface DreamComposeInput {
   focus?: DreamFocus[]
 }
 
+export interface GenerationAttempt {
+  id: string
+  startedAt: string
+  calls: Array<{
+    stage: string
+    model?: string
+    context: number
+    input: number
+    reserve: number
+    fits: boolean
+    margin: number
+    timeoutMs: number
+    startedAt: string
+    elapsedMs?: number
+  }>
+}
+
 export interface DreamSession {
+  attempt?: GenerationAttempt
+  completedAt?: string
+  retryable?: boolean
   id: string
   agentId: string
   status: DreamSessionStatus
@@ -2301,6 +2332,7 @@ export interface ProfileEvidenceCoverageSummary {
 }
 
 export interface ProfileInterviewTurn {
+  attemptId?: string
   id: string
   runId: string
   stage: ProfileAnalysisStage
@@ -2379,6 +2411,8 @@ export interface PsychologicalProfile {
 }
 
 export interface ProfileAnalysisRun {
+  attempt?: GenerationAttempt
+  retryable?: boolean
   id: string
   agentId: string
   status: ProfileAnalysisRunStatus

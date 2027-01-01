@@ -9,6 +9,7 @@ import {
   RefreshCw,
 } from 'lucide-react'
 import { ChatMessageContent } from '@/components/chat/ChatMessageContent'
+import { PromptGuidanceTrace } from '@/components/PromptGuidanceTrace'
 import { LibraryInfluenceTrace } from '@/components/library/LibraryInfluenceTrace'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -948,6 +949,7 @@ export function CreativeStudio({ agentId, agentName }: CreativeStudioProps) {
                       </div>
                     ))
                   )}
+                  <PromptGuidanceTrace key={selectedArtifact?.id} agentId={agentId} calls={selectedArtifact?.promptGuidance ? [{ stage: selectedArtifact.artifactRole || "Creative", blocks: selectedArtifact.promptGuidance }] : undefined} />
                   <LibraryInfluenceTrace metadata={detail?.session} compact />
                 </div>
               </div>

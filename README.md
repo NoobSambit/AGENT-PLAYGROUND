@@ -14,6 +14,8 @@ npm run dev
 Create `.env.local` from `.env.example` before running the app. Runtime now uses `DATABASE_URL` and `PERSISTENCE_MODE`; Firestore admin credentials are only needed for export and backfill scripts.
 `npm run dev` starts local PostgreSQL when needed, applies migrations, and starts Next.js. Press Ctrl+C once to stop the session. The terminal reports when the app workers and any database started by this run have exited. A database that was already running stays available.
 
+For local Dream and Profile calls, set `OLLAMA_CONTEXT_LENGTH=8192` in the app environment if the runner supports it. The default request window is 4096. See [local setup](docs/getting-started.md).
+
 ## Core Commands
 
 ```bash

@@ -279,6 +279,15 @@ export function ProfileViewer({ agent, refreshToken = 0, onOpenLibraryReview }: 
   }, [agent.id])
 
   useEffect(() => {
+    const refresh = () => {
+      void loadBootstrap(true)
+      if (activeRunId) void loadRunDetail(activeRunId).catch(() => setError('Could not refresh. Retry when connected.'))
+    }
+    window.addEventListener('online', refresh)
+    return () => window.removeEventListener('online', refresh)
+  }, [activeRunId, loadBootstrap, loadRunDetail])
+
+  useEffect(() => {
     void loadBootstrap()
   }, [loadBootstrap, refreshToken])
 
@@ -291,7 +300,7 @@ export function ProfileViewer({ agent, refreshToken = 0, onOpenLibraryReview }: 
   }, [activeRunId, loadRunDetail])
 
   useEffect(() => {
-    if (!activeRunId || !detail?.run || (detail.run.status !== 'draft' && detail.run.status !== 'running')) {
+    if (!activeRunId || !detail?.run || (!running && detail.run.status !== 'running')) {
       return
     }
 
@@ -305,27 +314,28 @@ export function ProfileViewer({ agent, refreshToken = 0, onOpenLibraryReview }: 
     }, 1500)
 
     return () => window.clearInterval(intervalId)
-  }, [activeRunId, detail?.run, loadBootstrap, loadRunDetail])
+  }, [activeRunId, detail?.run, loadBootstrap, loadRunDetail, running])
 
   const selectedProfile = detail?.run?.latestProfile || bootstrap?.profile || null
   const selectedCommunication = bootstrap?.communicationFingerprint || null
-  const handleStartAnalysis = async () => {
+  const handleStartAnalysis = async (retry?: ProfileAnalysisRun) => {
     try {
       setError(null)
       setRunning(true)
       setMode('analysis')
 
-      const runPayload = await parseResponse<{ run: ProfileAnalysisRun }>(await fetch(`/api/agents/${agent.id}/profile/runs`, {
+      const runPayload = retry ? { run: retry } : await parseResponse<{ run: ProfileAnalysisRun }>(await fetch(`/api/agents/${agent.id}/profile/runs`, {
         method: 'POST',
       }))
       setActiveRunId(runPayload.run.id)
-      setDetail({ run: runPayload.run, interviewTurns: [], pipelineEvents: [] })
+      if (!retry) setDetail({ run: runPayload.run, interviewTurns: [], pipelineEvents: [] })
       await loadBootstrap(true)
 
-      void fetch(`/api/agents/${agent.id}/profile/runs/${runPayload.run.id}/execute`, {
+      const execution = fetch(`/api/agents/${agent.id}/profile/runs/${runPayload.run.id}/execute`, {
         method: 'POST',
         headers: buildLLMPreferenceHeaders(selectedProvider, activeModel),
       })
+      void execution
         .then(async (response) => {
           if (!response.ok) {
             const payload = await response.json().catch(() => ({}))
@@ -335,7 +345,8 @@ export function ProfileViewer({ agent, refreshToken = 0, onOpenLibraryReview }: 
           await loadBootstrap(true)
         })
         .catch((nextError) => {
-          console.error('Failed to execute profile analysis run:', nextError)
+          void loadRunDetail(runPayload.run.id)
+          void loadBootstrap(true)
           setError(nextError instanceof Error ? nextError.message : 'Failed to execute profile analysis run')
         })
         .finally(() => {
@@ -467,6 +478,12 @@ export function ProfileViewer({ agent, refreshToken = 0, onOpenLibraryReview }: 
                   {detail?.run?.failureReason && (
                     <div className="mt-3 rounded-sm border border-red-500/20 bg-red-500/5 px-3 py-2 text-xs leading-5 text-red-200">
                       {detail.run.failureReason}
+                      {detail.run.retryable && (
+                        <Button variant="outline" size="sm" disabled={running}
+                          onClick={() => void handleStartAnalysis(detail.run ?? undefined)}>
+                          Retry analysis
+                        </Button>
+                      )}
                     </div>
                   )}
                   <ProfileLibraryCandidateStatus run={detail?.run || null} onOpenLibraryReview={onOpenLibraryReview} />
@@ -647,7 +664,8 @@ export function ProfileViewer({ agent, refreshToken = 0, onOpenLibraryReview }: 
                             </div>
                             <div className="mt-2 flex flex-wrap gap-2 text-[10px]">
                               <span className={`rounded-sm border px-2 py-0.5 ${getQualityBadgeClass(selectedProfile.qualityStatus)}`}>
-                                active profile {toLabel(selectedProfile.qualityStatus || 'legacy_unvalidated')}
+                                {detail?.run?.latestProfile && bootstrap?.profile?.sourceRunId !== detail.run.id
+                                  ? 'Run candidate' : 'Active profile'} {toLabel(selectedProfile.qualityStatus || 'legacy_unvalidated')}
                               </span>
                               {selectedProfile.profileVersion && (
                                 <span className="rounded-sm border border-zinc-700/60 px-2 py-0.5 text-muted-foreground">
@@ -768,7 +786,9 @@ export function ProfileViewer({ agent, refreshToken = 0, onOpenLibraryReview }: 
                   ) : (
                     (detail?.interviewTurns || []).map((turn) => (
                       <div key={turn.id} className="rounded-sm border border-border/30 bg-muted/5 p-3">
-                        <div className="text-[10px] font-bold uppercase tracking-[0.18em] text-muted-foreground">{turn.stage.replaceAll('_', ' ')}</div>
+                        <div className="text-[10px] font-bold uppercase tracking-[0.18em] text-muted-foreground">{turn.stage.replaceAll('_', ' ')}
+                          {turn.attemptId && turn.attemptId !== detail?.run?.attempt?.id && ' (earlier attempt)'}
+                        </div>
                         <div className="mt-2 text-sm font-medium text-foreground">{turn.question || turn.prompt}</div>
                         <div className="mt-2 text-sm leading-6 text-muted-foreground">{turn.answer || turn.response}</div>
                         {(turn.evidenceRefs || []).length > 0 && (

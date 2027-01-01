@@ -109,3 +109,9 @@ Hard-failure flags:
 - provider timeout or malformed output
 - failing dream quality gate after one repair pass
 - save attempted on non-passing or non-ready session
+
+## Attempt recovery
+
+The server estimates the entire message list, including JSON instructions and role overhead, reserves the maximum answer and leaves 128 tokens of margin. Requests that exceed the window fail before dispatch. Provider timeouts and malformed structured replies terminate the attempt at its recorded stage. See the [API fields](../api/README.md#attempt-fields). Interview findings replace repeated dialogue and scaffold JSON. Short evidence aliases map back to original signal IDs. Only a passing run can replace the active profile.
+
+Chat and Creative snapshots retain the saved Dream ID after the 24-hour impression expires. The saved-detail endpoint looks up that artifact independently of recent sessions or current impressions.

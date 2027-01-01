@@ -17,6 +17,8 @@ Runtime variables:
 - `PERSISTENCE_MODE`
 - `GOOGLE_AI_API_KEY` or `GROQ_API_KEY` or `OLLAMA_BASE_URL`
 
+Dream and Profile use the optional server variable `OLLAMA_CONTEXT_LENGTH` for both admission and Ollama's `num_ctx`. Choose a value supported by the installed model and available memory. The default is 4096 tokens. The stock Qwen replay uses 8192. A larger window does not remove the per-call deadline.
+
 Migration-only variables:
 
 - `FIREBASE_SERVICE_ACCOUNT_JSON`, or

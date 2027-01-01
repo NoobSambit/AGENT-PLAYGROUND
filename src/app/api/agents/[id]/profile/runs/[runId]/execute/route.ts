@@ -1,3 +1,4 @@
+import { AttemptConflict } from '@/lib/db/utils'
 import { NextRequest, NextResponse } from 'next/server'
 import { getProviderInfoForRequest, llmRuntimeErrorResponse } from '@/lib/llm/requestPreference'
 import { getLLMExecution } from '@/lib/llm/runtime'
@@ -24,6 +25,10 @@ export async function POST(
       })),
     })
   } catch (error) {
+    if (error instanceof AttemptConflict) {
+      const { runId } = await params
+      return NextResponse.json({ runId, code: 'attempt_conflict', error: 'Attempt changed. Refresh the current result.' }, { status: 409 })
+    }
     const runtimeError = llmRuntimeErrorResponse(error)
     if (runtimeError) return runtimeError
     console.error('Execute profile run error:', error)

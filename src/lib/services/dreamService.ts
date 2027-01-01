@@ -1,7 +1,8 @@
 import { buildMessageRenderData } from '@/lib/chat/rendering'
-import { generateId } from '@/lib/db/utils'
+import { AttemptConflict, generateId } from '@/lib/db/utils'
 import { getPersistenceMode, readsFromPostgres, writesToFirestore, writesToPostgres } from '@/lib/db/persistence'
-import { generateText } from '@/lib/llm/provider'
+import { withPostgresTransaction } from '@/lib/db/client'
+import { expired, failureReason, InvalidOutput, newAttempt, stageGenerator, type StageGenerator } from '@/lib/llm/attempt'
 import { resolveProviderInfoModel } from '@/lib/llm/runtime'
 import type { LLMProviderInfo } from '@/lib/llmConfig'
 import {
@@ -276,8 +277,7 @@ class DreamService {
     return new Date(impression.expiresAt).getTime() > Date.now() ? impression : null
   }
 
-  buildPromptContext(agent: AgentRecord): string | undefined {
-    const impression = this.getActiveImpression(agent)
+  buildPromptContext(agent: AgentRecord, impression = this.getActiveImpression(agent)): string | undefined {
     if (!impression) return undefined
     return [
       `Active dream residue is still present until ${formatDateTime(impression.expiresAt)}.`,
@@ -293,7 +293,7 @@ class DreamService {
     const agent = await AgentService.getAgentById(agentId)
     if (!agent) throw new Error('Agent not found')
 
-    const recentSessions = readsFromPostgres(getPersistenceMode())
+    const sessions = readsFromPostgres(getPersistenceMode())
       ? await DreamWorkspaceRepository.listSessions(agentId, { limit: 8 })
       : await listDreamSessionsFromFirestore(agentId, 8)
 
@@ -301,6 +301,7 @@ class DreamService {
       ? await DreamWorkspaceRepository.listDreamsForAgent(agentId, { savedOnly: true, limit: 8 })
       : await listSavedDreamsFromFirestore(agentId, 8)
 
+    const recentSessions = await Promise.all(sessions.map(row => this.recoverSession(row)))
     const readyToSaveCount = recentSessions.filter((session) => session.status === 'ready').length
     const failedSessions = recentSessions.filter((session) => session.status === 'failed').length
     const nightmareCount = recentSavedDreams.filter((dream) => dream.type === 'nightmare').length
@@ -400,6 +401,29 @@ class DreamService {
     return session
   }
 
+  private async recoverSession(record: DreamSession): Promise<DreamSession> {
+    if (record.status === 'failed' && record.qualityStatus === 'pending') {
+      return { ...record, qualityStatus: 'failed', retryable: true, failureReason: 'Evaluation incomplete.' }
+    }
+    if (record.status !== 'generating' || !expired(record)) return record
+    const now = new Date().toISOString()
+    const failed: DreamSession = {
+      ...record, status: 'failed', qualityStatus: 'failed', retryable: true,
+      failureReason: 'Attempt expired before completion.', completedAt: now, updatedAt: now,
+    }
+    try {
+      await this.saveSession(failed, record)
+      await this.savePipelineEvent(record.agentId, {
+        id: generateId('dream_event'), sessionId: record.id, stage: record.latestStage, status: 'failed',
+        summary: 'Attempt expired before completion.', payload: { attempt: record.attempt }, createdAt: now,
+      })
+      return failed
+    } catch (error) {
+      if (!(error instanceof AttemptConflict)) throw error
+      return await DreamWorkspaceRepository.getSession(record.id) ?? record
+    }
+  }
+
   async getSessionDetail(agentId: string, sessionId: string): Promise<DreamSessionDetail> {
     if (readsFromPostgres(getPersistenceMode())) {
       const session = await DreamWorkspaceRepository.getSession(sessionId)
@@ -407,7 +431,7 @@ class DreamService {
         return { session: null, dreams: [], pipelineEvents: [] }
       }
       return {
-        session,
+        session: await this.recoverSession(session),
         dreams: await DreamWorkspaceRepository.listDreamsForSession(sessionId),
         pipelineEvents: await DreamWorkspaceRepository.listPipelineEvents(sessionId),
       }
@@ -428,180 +452,134 @@ class DreamService {
     const existing = await this.getSessionRecord(agentId, sessionId)
     if (!existing) throw new Error('Dream session not found')
 
-    const contextSignals = await this.buildContextSignals(agent, existing.normalizedInput)
-    const recurringThemes = contextSignals
-      .filter((signal) => signal.sourceType === 'dream')
-      .map((signal) => signal.label)
-      .slice(0, 4)
-    const recurringSymbols = contextSignals
-      .filter((signal) => signal.sourceType === 'dream')
-      .flatMap((signal) => signal.snippet.split(',').map((entry) => entry.trim()))
-      .slice(0, 4)
-
-    const contextPacket: NonNullable<DreamSession['contextPacket']> = {
-      selectedSignals: contextSignals,
-      summary: `${contextSignals.length} ranked signals selected for ${existing.type.replaceAll('_', ' ')} dream generation.`,
-      dominantEmotion: emotionalService.getDominantEmotion(agent.emotionalState, agent.emotionalProfile),
-      recurringThemes,
-      recurringSymbols,
-      activeDreamImpression: this.getActiveImpression(agent),
-    }
-
+    if (existing.status === 'saved' || existing.status === 'generating') throw new AttemptConflict()
+    const attempt = newAttempt()
     let session: DreamSession = {
-      ...existing,
-      status: 'generating',
-      latestStage: 'condition_subconscious',
-      contextPacket,
-      sourceRefs: contextPacket.selectedSignals.slice(0, 8).map((signal) => ({
-        id: signal.id,
-        sourceType: signal.sourceType,
-        label: signal.label,
-        reason: signal.reason,
-        linkedEntityId: signal.linkedEntityId,
-      })),
-      provider: providerInfo.provider,
-      model: providerInfo.model,
-      promptVersion: DREAM_PROMPT_VERSION,
-      qualityStatus: 'pending',
-      failureReason: undefined,
-      updatedAt: new Date().toISOString(),
+      ...existing, attempt, status: 'generating', qualityStatus: 'pending', latestStage: 'condition_subconscious',
+      retryable: false, completedAt: undefined, failureReason: undefined, finalDreamId: undefined,
+      latestEvaluation: undefined, validation: undefined, rawModelOutput: undefined, repairCount: 0,
+      provider: runtime.provider, model: runtime.model, updatedAt: new Date().toISOString(),
     }
-    await this.saveSession(session)
-    await this.savePipelineEvent(agentId, {
-      id: generateId('dream_event'),
-      sessionId,
-      stage: 'condition_subconscious',
-      status: 'active',
-      summary: 'Conditioning dream generation from persona, emotion, memory, journals, and recurring motifs.',
-      payload: {
-        signalCount: contextSignals.length,
-      },
-      createdAt: new Date().toISOString(),
+    await this.saveSession(session, existing)
+    const generate = stageGenerator(runtime, attempt, async stage => {
+      session = { ...session, latestStage: stage as DreamSession['latestStage'], updatedAt: new Date().toISOString() }
+      await this.saveSession(session)
     })
+    try {
+      const contextSignals = await this.buildContextSignals(agent, existing.normalizedInput)
+      const recurringThemes = contextSignals
+        .filter((signal) => signal.sourceType === 'dream')
+        .map((signal) => signal.label)
+        .slice(0, 4)
+      const recurringSymbols = contextSignals
+        .filter((signal) => signal.sourceType === 'dream')
+        .flatMap((signal) => signal.snippet.split(',').map((entry) => entry.trim()))
+        .slice(0, 4)
 
-    await this.savePipelineEvent(agentId, {
-      id: generateId('dream_event'),
-      sessionId,
-      stage: 'condition_subconscious',
-      status: 'completed',
-      summary: 'Prepared a bounded subconscious packet from recent agent state and saved materials.',
-      payload: {
+      const contextPacket: NonNullable<DreamSession['contextPacket']> = {
+        selectedSignals: contextSignals,
+        summary: `${contextSignals.length} ranked signals selected for ${existing.type.replaceAll('_', ' ')} dream generation.`,
+        dominantEmotion: emotionalService.getDominantEmotion(agent.emotionalState, agent.emotionalProfile),
+        recurringThemes,
+        recurringSymbols,
+        activeDreamImpression: this.getActiveImpression(agent),
+      }
+
+      session = {
+        ...session,
+        latestStage: 'condition_subconscious',
         contextPacket,
-      },
-      createdAt: new Date().toISOString(),
-    })
+        sourceRefs: contextPacket.selectedSignals.slice(0, 8).map((signal) => ({
+          id: signal.id,
+          sourceType: signal.sourceType,
+          label: signal.label,
+          reason: signal.reason,
+          linkedEntityId: signal.linkedEntityId,
+        })),
+        provider: providerInfo.provider,
+        model: providerInfo.model,
+        promptVersion: DREAM_PROMPT_VERSION,
+        qualityStatus: 'pending',
+        failureReason: undefined,
+        updatedAt: new Date().toISOString(),
+      }
+      await this.saveSession(session)
+      await this.savePipelineEvent(agentId, {
+        id: generateId('dream_event'),
+        sessionId,
+        stage: 'condition_subconscious',
+        status: 'active',
+        summary: 'Conditioning dream generation from persona, emotion, memory, journals, and recurring motifs.',
+        payload: {
+          signalCount: contextSignals.length,
+        },
+        createdAt: new Date().toISOString(),
+      })
 
-    const draftResponse = await generateText({
-      providerInfo,
-      temperature: existing.type === 'nightmare' ? 0.8 : 0.86,
-      maxTokens: 2600,
-      messages: [
-        { role: 'system', content: this.buildGeneratorSystemPrompt(agent, session) },
-        { role: 'user', content: this.buildDraftPrompt(session, contextPacket) },
-      ],
-    })
+      await this.savePipelineEvent(agentId, {
+        id: generateId('dream_event'),
+        sessionId,
+        stage: 'condition_subconscious',
+        status: 'completed',
+        summary: 'Prepared a bounded subconscious packet from recent agent state and saved materials.',
+        payload: {
+          contextPacket,
+        },
+        createdAt: new Date().toISOString(),
+      })
 
-    const draftBuild = this.parseDream({
-      agent,
-      session,
-      llmResponse: draftResponse.content,
-      providerInfo: draftResponse.providerInfo,
-      version: 1,
-      artifactRole: 'draft',
-    })
-    let candidateDream = await this.saveDream(draftBuild.dream)
-
-    await this.savePipelineEvent(agentId, {
-      id: generateId('dream_event'),
-      sessionId,
-      stage: 'draft_dream',
-      status: 'completed',
-      summary: `Generated draft "${candidateDream.title}".`,
-      payload: {
-        execution: draftResponse.execution,
-        dreamId: candidateDream.id,
-        sceneCount: candidateDream.scenes.length,
-        normalization: candidateDream.normalization,
-        validation: candidateDream.validation,
-      },
-      createdAt: new Date().toISOString(),
-    })
-
-    await this.savePipelineEvent(agentId, {
-      id: generateId('dream_event'),
-      sessionId,
-      stage: 'extract_symbols',
-      status: 'completed',
-      summary: `Extracted ${candidateDream.symbols.length} symbols and ${candidateDream.latentTensions.length} latent tensions.`,
-      payload: {
-        dreamId: candidateDream.id,
-        symbols: candidateDream.symbols,
-        latentTensions: candidateDream.latentTensions,
-      },
-      createdAt: new Date().toISOString(),
-    })
-
-    const draftEvaluationStart = runtime.calls.length
-    let evaluation = candidateDream.validation?.pass
-      ? await this.evaluateDream(agent, session, candidateDream, providerInfo)
-      : this.createBlockedEvaluation(candidateDream.validation || createValidationReport({ validatorVersion: DREAM_VALIDATOR_VERSION }))
-    candidateDream = await this.updateDream({
-      ...candidateDream,
-      evaluation,
-      displayMetrics: deriveDisplayMetrics(evaluation),
-      impressionPreview: evaluation.pass ? this.deriveImpressionPreview(candidateDream) : undefined,
-      qualityScore: evaluation.overallScore,
-      ...syncTrackedQualityState({
-        ...candidateDream,
-      }, { evaluationPass: evaluation.pass }),
-      updatedAt: new Date().toISOString(),
-    })
-
-    await this.savePipelineEvent(agentId, {
-      id: generateId('dream_event'),
-      sessionId,
-      stage: 'evaluate_quality',
-      status: 'completed',
-      summary: evaluation.evaluatorSummary,
-      payload: {
-        execution: runtime.calls[draftEvaluationStart] ?? null,
-        dreamId: candidateDream.id,
-        evaluation,
-        validation: candidateDream.validation,
-      },
-      createdAt: new Date().toISOString(),
-    })
-
-    const draftGate = applyFinalQualityGate({
-      validation: candidateDream.validation,
-      evaluation,
-      thresholds: DREAM_GATE_THRESHOLDS,
-    })
-
-    if (!draftGate.pass) {
-      const repairResponse = await generateText({
-        providerInfo,
-        temperature: 0.7,
+      const draftResponse = await generate('draft_dream', {
+        temperature: existing.type === 'nightmare' ? 0.8 : 0.86,
         maxTokens: 2600,
         messages: [
           { role: 'system', content: this.buildGeneratorSystemPrompt(agent, session) },
-          { role: 'user', content: this.buildRepairPrompt(session, candidateDream, evaluation) },
+          { role: 'user', content: this.buildDraftPrompt(session, contextPacket) },
         ],
       })
 
-      const repairBuild = this.parseDream({
+      const draftBuild = this.parseDream({
         agent,
         session,
-        llmResponse: repairResponse.content,
-        providerInfo: repairResponse.providerInfo,
-        version: 2,
-        artifactRole: 'repair',
-        sourceDreamId: candidateDream.id,
+        llmResponse: draftResponse.content,
+        providerInfo: draftResponse.providerInfo,
+        version: 1,
+        artifactRole: 'draft',
       })
-      candidateDream = await this.saveDream(repairBuild.dream)
+      let candidateDream = await this.saveDream(draftBuild.dream)
 
-      evaluation = candidateDream.validation?.pass
-        ? await this.evaluateDream(agent, session, candidateDream, providerInfo)
+      await this.savePipelineEvent(agentId, {
+        id: generateId('dream_event'),
+        sessionId,
+        stage: 'draft_dream',
+        status: 'completed',
+        summary: `Generated draft "${candidateDream.title}".`,
+        payload: {
+          execution: draftResponse.execution,
+          dreamId: candidateDream.id,
+          sceneCount: candidateDream.scenes.length,
+          normalization: candidateDream.normalization,
+          validation: candidateDream.validation,
+        },
+        createdAt: new Date().toISOString(),
+      })
+
+      await this.savePipelineEvent(agentId, {
+        id: generateId('dream_event'),
+        sessionId,
+        stage: 'extract_symbols',
+        status: 'completed',
+        summary: `Extracted ${candidateDream.symbols.length} symbols and ${candidateDream.latentTensions.length} latent tensions.`,
+        payload: {
+          dreamId: candidateDream.id,
+          symbols: candidateDream.symbols,
+          latentTensions: candidateDream.latentTensions,
+        },
+        createdAt: new Date().toISOString(),
+      })
+
+      const draftEvaluationStart = runtime.calls.length
+      let evaluation = candidateDream.validation?.pass
+        ? await this.evaluateDream(agent, session, candidateDream, generate)
         : this.createBlockedEvaluation(candidateDream.validation || createValidationReport({ validatorVersion: DREAM_VALIDATOR_VERSION }))
       candidateDream = await this.updateDream({
         ...candidateDream,
@@ -609,10 +587,8 @@ class DreamService {
         displayMetrics: deriveDisplayMetrics(evaluation),
         impressionPreview: evaluation.pass ? this.deriveImpressionPreview(candidateDream) : undefined,
         qualityScore: evaluation.overallScore,
-        repairCount: 1,
         ...syncTrackedQualityState({
           ...candidateDream,
-          repairCount: 1,
         }, { evaluationPass: evaluation.pass }),
         updatedAt: new Date().toISOString(),
       })
@@ -620,91 +596,172 @@ class DreamService {
       await this.savePipelineEvent(agentId, {
         id: generateId('dream_event'),
         sessionId,
-        stage: 'repair_dream',
-        status: applyFinalQualityGate({
-          validation: candidateDream.validation,
-          evaluation,
-          thresholds: DREAM_GATE_THRESHOLDS,
-        }).pass ? 'completed' : 'failed',
-        summary: evaluation.pass ? 'Repair pass improved symbolism and grounding enough for review.' : 'Repair pass still failed the dream quality gate.',
+        stage: 'evaluate_quality',
+        status: 'completed',
+        summary: evaluation.evaluatorSummary,
         payload: {
-          execution: repairResponse.execution,
-          evaluationExecution: runtime.calls.at(-1) === repairResponse.execution ? null : runtime.calls.at(-1),
+          execution: runtime.calls[draftEvaluationStart] ?? null,
           dreamId: candidateDream.id,
           evaluation,
           validation: candidateDream.validation,
         },
         createdAt: new Date().toISOString(),
       })
-    }
 
-    const { dream: finalDream, gate } = await this.finalizeDreamCandidate({
-      session,
-      sourceDream: candidateDream,
-      evaluation,
-    })
-    const impressionPreview = finalDream.impressionPreview
-
-    await this.savePipelineEvent(agentId, {
-      id: generateId('dream_event'),
-      sessionId,
-      stage: 'derive_impression',
-      status: gate.pass ? 'completed' : 'skipped',
-      summary: gate.pass ? 'Derived a bounded behavioral residue preview for review.' : 'Skipped impression preview because the draft failed the quality gate.',
-      payload: {
-        dreamId: finalDream.id,
-        impressionPreview,
-      },
-      createdAt: new Date().toISOString(),
-    })
-
-    session = {
-      ...session,
-      status: gate.pass ? 'ready' : 'failed',
-      latestStage: gate.pass ? 'ready' : 'failed',
-      qualityStatus: gate.qualityStatus,
-      latestEvaluation: evaluation,
-      finalDreamId: finalDream.id,
-      repairCount: candidateDream.repairCount ?? 0,
-      rawModelOutput: candidateDream.rawModelOutput,
-      validation: candidateDream.validation,
-      failureReason: gate.pass ? undefined : [evaluation.evaluatorSummary, ...gate.blockerReasons].filter(Boolean).join(' | '),
-      updatedAt: new Date().toISOString(),
-    }
-    await this.saveSession(session)
-    await this.savePipelineEvent(agentId, {
-      id: generateId('dream_event'),
-      sessionId,
-      stage: gate.pass ? 'ready' : 'failed',
-      status: gate.pass ? 'completed' : 'failed',
-      summary: gate.pass ? 'Dream draft is ready for review and explicit save.' : 'Dream draft failed the quality gate and requires regeneration.',
-      payload: {
-        executionCalls: [...runtime.calls],
-        dreamId: finalDream.id,
+      const draftGate = applyFinalQualityGate({
+        validation: candidateDream.validation,
         evaluation,
-        validation: finalDream.validation,
-        blockerReasons: gate.blockerReasons,
-      },
-      createdAt: new Date().toISOString(),
-    })
-
-    if (!gate.pass) {
-      await this.recordQualityFailureObservation({
-        agentId,
-        feature: 'dream',
-        description: `Dream session ${sessionId} was blocked by the final quality gate.`,
-        blockerReasons: gate.blockerReasons,
-        evidenceRefs: [sessionId, candidateDream.id, finalDream.id],
-        rawExcerpt: candidateDream.rawModelOutput?.text,
-        outputExcerpt: finalDream.summary,
-        qualityScore: evaluation.overallScore,
+        thresholds: DREAM_GATE_THRESHOLDS,
       })
-    }
 
-    return this.getSessionDetail(agentId, sessionId)
+      if (!draftGate.pass) {
+        const repairResponse = await generate('repair_dream', {
+          temperature: 0.7,
+          maxTokens: 2600,
+          messages: [
+            { role: 'system', content: this.buildGeneratorSystemPrompt(agent, session) },
+            { role: 'user', content: this.buildRepairPrompt(session, candidateDream, evaluation) },
+          ],
+        })
+
+        const repairBuild = this.parseDream({
+          agent,
+          session,
+          llmResponse: repairResponse.content,
+          providerInfo: repairResponse.providerInfo,
+          version: 2,
+          artifactRole: 'repair',
+          sourceDreamId: candidateDream.id,
+        })
+        candidateDream = await this.saveDream(repairBuild.dream)
+
+        evaluation = candidateDream.validation?.pass
+          ? await this.evaluateDream(agent, session, candidateDream, generate)
+          : this.createBlockedEvaluation(candidateDream.validation || createValidationReport({ validatorVersion: DREAM_VALIDATOR_VERSION }))
+        candidateDream = await this.updateDream({
+          ...candidateDream,
+          evaluation,
+          displayMetrics: deriveDisplayMetrics(evaluation),
+          impressionPreview: evaluation.pass ? this.deriveImpressionPreview(candidateDream) : undefined,
+          qualityScore: evaluation.overallScore,
+          repairCount: 1,
+          ...syncTrackedQualityState({
+            ...candidateDream,
+            repairCount: 1,
+          }, { evaluationPass: evaluation.pass }),
+          updatedAt: new Date().toISOString(),
+        })
+
+        await this.savePipelineEvent(agentId, {
+          id: generateId('dream_event'),
+          sessionId,
+          stage: 'repair_dream',
+          status: applyFinalQualityGate({
+            validation: candidateDream.validation,
+            evaluation,
+            thresholds: DREAM_GATE_THRESHOLDS,
+          }).pass ? 'completed' : 'failed',
+          summary: evaluation.pass ? 'Repair pass improved symbolism and grounding enough for review.' : 'Repair pass still failed the dream quality gate.',
+          payload: {
+            execution: repairResponse.execution,
+            evaluationExecution: runtime.calls.at(-1) === repairResponse.execution ? null : runtime.calls.at(-1),
+            dreamId: candidateDream.id,
+            evaluation,
+            validation: candidateDream.validation,
+          },
+          createdAt: new Date().toISOString(),
+        })
+      }
+
+      const { dream: finalDream, gate } = await this.finalizeDreamCandidate({
+        session,
+        sourceDream: candidateDream,
+        evaluation,
+      })
+      const impressionPreview = finalDream.impressionPreview
+
+      await this.savePipelineEvent(agentId, {
+        id: generateId('dream_event'),
+        sessionId,
+        stage: 'derive_impression',
+        status: gate.pass ? 'completed' : 'skipped',
+        summary: gate.pass ? 'Derived a bounded behavioral residue preview for review.' : 'Skipped impression preview because the draft failed the quality gate.',
+        payload: {
+          dreamId: finalDream.id,
+          impressionPreview,
+        },
+        createdAt: new Date().toISOString(),
+      })
+
+      session = {
+        ...session,
+        status: gate.pass ? 'ready' : 'failed',
+        latestStage: gate.pass ? 'ready' : session.latestStage,
+        completedAt: new Date().toISOString(), retryable: !gate.pass,
+        qualityStatus: gate.qualityStatus,
+        latestEvaluation: evaluation,
+        finalDreamId: finalDream.id,
+        repairCount: candidateDream.repairCount ?? 0,
+        rawModelOutput: candidateDream.rawModelOutput,
+        validation: candidateDream.validation,
+        failureReason: gate.pass ? undefined : 'Dream failed the quality gate. Review the evaluation before retrying.',
+        updatedAt: new Date().toISOString(),
+      }
+      await this.saveSession(session)
+      await this.savePipelineEvent(agentId, {
+        id: generateId('dream_event'),
+        sessionId,
+        stage: gate.pass ? 'ready' : 'failed',
+        status: gate.pass ? 'completed' : 'failed',
+        summary: gate.pass ? 'Dream draft is ready for review and explicit save.' : 'Dream draft failed the quality gate and requires regeneration.',
+        payload: {
+          executionCalls: [...runtime.calls],
+          dreamId: finalDream.id,
+          evaluation,
+          validation: finalDream.validation,
+          blockerReasons: gate.blockerReasons,
+        },
+        createdAt: new Date().toISOString(),
+      })
+
+      if (!gate.pass) {
+        await this.recordQualityFailureObservation({
+          agentId,
+          feature: 'dream',
+          description: `Dream session ${sessionId} was blocked by the final quality gate.`,
+          blockerReasons: gate.blockerReasons,
+          evidenceRefs: [sessionId, candidateDream.id, finalDream.id],
+          rawExcerpt: candidateDream.rawModelOutput?.text,
+          outputExcerpt: finalDream.summary,
+          qualityScore: evaluation.overallScore,
+        })
+      }
+
+      return this.getSessionDetail(agentId, sessionId)
+    } catch (error) {
+      if (error instanceof AttemptConflict || session.status !== 'generating') throw error
+      const now = new Date().toISOString()
+      const reason = failureReason(error)
+      await this.saveSession({
+        ...session, status: 'failed', qualityStatus: 'failed', failureReason: reason,
+        completedAt: now, updatedAt: now, retryable: true,
+      })
+      await this.savePipelineEvent(agentId, {
+        id: generateId('dream_event'), sessionId, stage: session.latestStage, status: 'failed',
+        summary: reason, payload: { attemptId: attempt.id, attempt, executionCalls: runtime.calls }, createdAt: now,
+      })
+      return this.getSessionDetail(agentId, sessionId)
+    }
   }
 
   async saveSessionDream(agentId: string, sessionId: string): Promise<DreamSessionDetail> {
+    if (writesToPostgres()) {
+      return withPostgresTransaction(() => this.commitDream(agentId, sessionId))
+    }
+    return this.commitDream(agentId, sessionId)
+  }
+
+  private async commitDream(agentId: string, sessionId: string): Promise<DreamSessionDetail> {
     const agent = await AgentService.getAgentById(agentId)
     if (!agent) throw new Error('Agent not found')
 
@@ -785,11 +842,12 @@ class DreamService {
         linkedActionId: savedDream.id,
       })
 
-      await AgentService.updateAgent(agentId, {
+      const activated = await AgentService.updateAgent(agentId, {
         emotionalState: emotionalUpdate.emotionalState,
         emotionalHistory: emotionalUpdate.emotionalHistory,
         activeDreamImpression: savedDream.impression,
       })
+      if (!activated) throw new Error('Dream activation failed')
     }
 
     return this.getSessionDetail(agentId, sessionId)
@@ -813,6 +871,11 @@ class DreamService {
     return detail.session?.agentId === agentId ? detail.session : null
   }
 
+  async getSavedDream(agentId: string, dreamId: string) {
+    const dream = await this.getDreamRecord(dreamId)
+    return dream?.agentId === agentId && dream.savedAt && dream.status === 'saved' ? dream : null
+  }
+
   private async getDreamRecord(dreamId: string) {
     if (readsFromPostgres(getPersistenceMode())) {
       return DreamWorkspaceRepository.getDream(dreamId)
@@ -820,10 +883,10 @@ class DreamService {
     return null
   }
 
-  private async saveSession(record: DreamSession) {
+  private async saveSession(record: DreamSession, expected?: DreamSession) {
     if (writesToPostgres(getPersistenceMode())) {
       await (await DreamWorkspaceRepository.getSession(record.id)
-        ? DreamWorkspaceRepository.updateSession(record.id, record)
+        ? DreamWorkspaceRepository.updateSession(record.id, record, expected)
         : DreamWorkspaceRepository.createSession(record))
     }
 
@@ -1072,7 +1135,7 @@ class DreamService {
       `Compose input: ${JSON.stringify(session.normalizedInput)}`,
       `Context summary: ${contextPacket.summary}`,
       `Selected signals:\n${signalLines}`,
-      'Write a dream artifact with clear scene progression, psychologically useful symbolism, and an interpretation that remains specific to the agent.',
+      'Write two or three scenes, each under 100 words, and two symbols. Write a dream artifact with clear scene progression, psychologically useful symbolism, and an interpretation that remains specific to the agent.',
       'Avoid generic fantasy filler, schema leakage, random lore, and meaningless symbols.',
       'Return JSON with keys:',
       '{',
@@ -1090,6 +1153,7 @@ class DreamService {
 
   private buildRepairPrompt(session: DreamSession, dream: Dream, evaluation: DreamQualityEvaluation) {
     return [
+      ...(session.contextPacket ? [this.buildDraftPrompt(session, session.contextPacket)] : []),
       `Repair the ${session.type} dream below so it passes the quality gate.`,
       `Current title: ${dream.title}`,
       `Validation blockers: ${(dream.validation?.hardFailureFlags || []).join(' | ') || 'none'}`,
@@ -1120,6 +1184,8 @@ class DreamService {
   }): DreamBuildResult {
     const parsedResult = safeParseJsonWithExtraction<DreamDraftPayload>(llmResponse)
     const parsed = parsedResult.parsed
+    if (!parsed || !Array.isArray(parsed.scenes) || !parsed.scenes.length ||
+        typeof parsed.title !== 'string' || typeof parsed.summary !== 'string') throw new InvalidOutput()
     const now = new Date().toISOString()
     const scenes = (parsed?.scenes || [])
       .map((scene, index): DreamScene => ({
@@ -1265,104 +1331,99 @@ class DreamService {
     agent: AgentRecord,
     session: DreamSession,
     dream: Dream,
-    providerInfo: LLMProviderInfo
+    generate: StageGenerator
   ): Promise<DreamQualityEvaluation> {
     const heuristic = this.heuristicEvaluation(agent, session, dream)
 
-    try {
-      const response = await generateText({
-        providerInfo,
-        temperature: 0.2,
-        maxTokens: 1800,
-        messages: [
-          {
-            role: 'system',
-            content: [
-              'Evaluate the dream artifact against a production rubric.',
-              'Return JSON only with keys: pass, overallScore, dimensions, hardFailureFlags, strengths, weaknesses, repairInstructions, evaluatorSummary.',
-              'Dimensions must include imageryVividness, symbolicCoherence, psychologicalGrounding, agentSpecificity, narrativeClarity, interpretiveUsefulness.',
-              'Hard-failure flags must only use: generic_fantasy_filler, schema_leakage, weak_symbolism, disconnected_agent_context, incoherent_scene_progression, unusable_interpretation.',
-            ].join('\n'),
-          },
-          {
-            role: 'user',
-            content: JSON.stringify({
-              agent: {
-                name: agent.name,
-                persona: summarizeText(agent.persona, 180),
-                goals: agent.goals.slice(0, 3),
-              },
-              session: session.normalizedInput,
-              contextSummary: session.contextPacket?.summary,
-              dream: {
-                title: dream.title,
-                summary: dream.summary,
-                scenes: dream.scenes,
-                symbols: dream.symbols,
-                themes: dream.themes,
-                latentTensions: dream.latentTensions,
-                interpretation: dream.interpretation,
-                emotionalProcessing: dream.emotionalProcessing,
-              },
-            }),
-          },
-        ],
-      })
+    const response = await generate('evaluate_quality', {
+      temperature: 0.2,
+      maxTokens: 1800,
+      messages: [
+        {
+          role: 'system',
+          content: [
+            'Evaluate the dream artifact against a production rubric.',
+            'Return JSON only with keys: pass, overallScore, dimensions, hardFailureFlags, strengths, weaknesses, repairInstructions, evaluatorSummary.',
+            'Dimensions must each be an object with numeric score out of 100 and short rationale. Include imageryVividness, symbolicCoherence, psychologicalGrounding, agentSpecificity, narrativeClarity, interpretiveUsefulness.',
+            'Hard-failure flags must only use: generic_fantasy_filler, schema_leakage, weak_symbolism, disconnected_agent_context, incoherent_scene_progression, unusable_interpretation.',
+          ].join('\n'),
+        },
+        {
+          role: 'user',
+          content: JSON.stringify({
+            agent: {
+              name: agent.name,
+              persona: summarizeText(agent.persona, 180),
+              goals: agent.goals.slice(0, 3),
+            },
+            session: session.normalizedInput,
+            contextSummary: session.contextPacket?.summary,
+            dream: {
+              title: dream.title,
+              summary: dream.summary,
+              scenes: dream.scenes,
+              symbols: dream.symbols,
+              themes: dream.themes,
+              latentTensions: dream.latentTensions,
+              interpretation: dream.interpretation,
+              emotionalProcessing: dream.emotionalProcessing,
+            },
+          }),
+        },
+      ],
+    })
 
-      const parsed = safeParseJsonWithExtraction<{
-        pass?: boolean
-        overallScore?: number
-        dimensions?: Record<DreamQualityDimension, { score?: number; rationale?: string }>
-        hardFailureFlags?: string[]
-        strengths?: string[]
-        weaknesses?: string[]
-        repairInstructions?: string[]
-        evaluatorSummary?: string
-      }>(response.content).parsed
+    const parsed = safeParseJsonWithExtraction<{
+      pass?: boolean
+      overallScore?: number
+      dimensions?: Record<DreamQualityDimension, { score?: number; rationale?: string }>
+      hardFailureFlags?: string[]
+      strengths?: string[]
+      weaknesses?: string[]
+      repairInstructions?: string[]
+      evaluatorSummary?: string
+    }>(response.content).parsed
 
-      if (!parsed?.dimensions) {
-        return heuristic
-      }
+    if (typeof parsed?.pass !== 'boolean' || !Number.isFinite(parsed.overallScore) ||
+        QUALITY_DIMENSIONS.some(key => !Number.isFinite(parsed.dimensions?.[key]?.score))) {
+      throw new InvalidOutput()
+    }
 
-      const dimensions = Object.fromEntries(
-        QUALITY_DIMENSIONS.map((dimension) => [
-          dimension,
-          {
-            score: clamp(Math.round(parsed.dimensions?.[dimension]?.score || heuristic.dimensions[dimension].score)),
-            rationale: parsed.dimensions?.[dimension]?.rationale?.trim() || heuristic.dimensions[dimension].rationale,
-          },
-        ])
-      ) as DreamQualityEvaluation['dimensions']
+    const dimensions = Object.fromEntries(
+      QUALITY_DIMENSIONS.map((dimension) => [
+        dimension,
+        {
+          score: clamp(Math.round(parsed.dimensions?.[dimension]?.score ?? heuristic.dimensions[dimension].score)),
+          rationale: parsed.dimensions?.[dimension]?.rationale?.trim() || heuristic.dimensions[dimension].rationale,
+        },
+      ])
+    ) as DreamQualityEvaluation['dimensions']
 
-      const hardFailureFlags = normalizeStringList(parsed.hardFailureFlags, 6)
-        .filter((flag): flag is DreamHardFailureFlag => [
-          'generic_fantasy_filler',
-          'schema_leakage',
-          'weak_symbolism',
-          'disconnected_agent_context',
-          'incoherent_scene_progression',
-          'unusable_interpretation',
-        ].includes(flag))
+    const hardFailureFlags = normalizeStringList(parsed.hardFailureFlags, 6)
+      .filter((flag): flag is DreamHardFailureFlag => [
+        'generic_fantasy_filler',
+        'schema_leakage',
+        'weak_symbolism',
+        'disconnected_agent_context',
+        'incoherent_scene_progression',
+        'unusable_interpretation',
+      ].includes(flag))
 
-      const overallScore = clamp(Math.round(parsed.overallScore || Object.values(dimensions).reduce((sum, entry) => sum + entry.score, 0) / QUALITY_DIMENSIONS.length))
-      const pass = Boolean(parsed.pass)
-        && overallScore >= 80
-        && Object.values(dimensions).every((entry) => entry.score >= 70)
-        && hardFailureFlags.length === 0
+    const overallScore = clamp(Math.round(parsed.overallScore ?? Object.values(dimensions).reduce((sum, entry) => sum + entry.score, 0) / QUALITY_DIMENSIONS.length))
+    const pass = Boolean(parsed.pass)
+      && overallScore >= 80
+      && Object.values(dimensions).every((entry) => entry.score >= 70)
+      && hardFailureFlags.length === 0
 
-      return {
-        pass,
-        overallScore,
-        dimensions,
-        hardFailureFlags,
-        strengths: normalizeStringList(parsed.strengths, 6),
-        weaknesses: normalizeStringList(parsed.weaknesses, 6),
-        repairInstructions: normalizeStringList(parsed.repairInstructions, 6),
-        evaluatorSummary: parsed.evaluatorSummary?.trim() || heuristic.evaluatorSummary,
-      }
-    } catch (error) {
-      console.error('Dream evaluation failed, using heuristic evaluator:', error)
-      return heuristic
+    return {
+      pass,
+      overallScore,
+      dimensions,
+      hardFailureFlags,
+      strengths: normalizeStringList(parsed.strengths, 6),
+      weaknesses: normalizeStringList(parsed.weaknesses, 6),
+      repairInstructions: normalizeStringList(parsed.repairInstructions, 6),
+      evaluatorSummary: parsed.evaluatorSummary?.trim() || heuristic.evaluatorSummary,
     }
   }
 

@@ -127,3 +127,5 @@ stateDiagram-v2
 - `src/lib/services/learningService.ts`
 - `src/lib/services/personalityEventService.ts`
 - `src/lib/db/schema.ts`
+
+In the selected turn's Context packet, expand **Inspect supplied guidance**. Open the saved Dream or Profile run inline and compare the supplied excerpt with the reply. Profiles without a recorded run show an unknown source.

@@ -134,7 +134,7 @@ function shouldShowRepair(detail: DreamSessionDetail | null) {
 }
 
 function getPreferredSessionId(sessions: DreamBootstrapPayload['recentSessions']) {
-  const preferred = sessions.find((session) => session.status !== 'generating')
+  const preferred = sessions[0]
   return preferred?.id || null
 }
 
@@ -266,6 +266,15 @@ export function DreamJournal({ agentId, agentName }: DreamJournalProps) {
   }, [agentId])
 
   useEffect(() => {
+    const refresh = () => {
+      void loadBootstrap(true)
+      if (activeSessionId) void loadSessionDetail(activeSessionId).catch(() => setError('Could not refresh. Retry when connected.'))
+    }
+    window.addEventListener('online', refresh)
+    return () => window.removeEventListener('online', refresh)
+  }, [activeSessionId, loadBootstrap, loadSessionDetail])
+
+  useEffect(() => {
     void loadBootstrap()
   }, [loadBootstrap])
 
@@ -274,21 +283,21 @@ export function DreamJournal({ agentId, agentName }: DreamJournalProps) {
       setDetail(null)
       return
     }
-    void loadSessionDetail(activeSessionId)
+    void loadSessionDetail(activeSessionId).catch(() => setError('Could not load dream. Retry when connected.'))
   }, [activeSessionId, loadSessionDetail])
 
   useEffect(() => {
-    if (!generating || !activeSessionId) return
+    if ((!generating && detail?.session?.status !== 'generating') || !activeSessionId) return
     const interval = window.setInterval(() => {
       void loadSessionDetail(activeSessionId).then((payload) => {
         if (payload.session?.status !== 'generating') {
           setGenerating(false)
           void loadBootstrap(true)
         }
-      })
+      }).catch(() => setGenerating(false))
     }, 1350)
     return () => window.clearInterval(interval)
-  }, [activeSessionId, generating, loadBootstrap, loadSessionDetail])
+  }, [activeSessionId, detail?.session?.status, generating, loadBootstrap, loadSessionDetail])
 
   const latestDream = useMemo(() => detail?.dreams[0] || null, [detail?.dreams])
   const archiveDream = useMemo(() => {
@@ -298,6 +307,7 @@ export function DreamJournal({ agentId, agentName }: DreamJournalProps) {
   const inspectorDream = mode === 'archive' ? archiveDream : latestDream
 
   const handleGenerate = useCallback(async (reuseCurrent = false) => {
+    let requestedId: string | null = null
     try {
       setError(null)
       setSaveStatus(null)
@@ -312,6 +322,7 @@ export function DreamJournal({ agentId, agentName }: DreamJournalProps) {
             body: JSON.stringify({ type, userNote, focus }),
           }))).session.id
 
+      requestedId = sessionId
       setActiveSessionId(sessionId)
       const payload = await parseResponse<DreamSessionDetail>(await fetch(`/api/agents/${agentId}/dream/sessions/${sessionId}/generate`, {
         method: 'POST',
@@ -322,11 +333,11 @@ export function DreamJournal({ agentId, agentName }: DreamJournalProps) {
       if (payload.session?.status !== 'generating') setGenerating(false)
       await loadBootstrap(true)
     } catch (nextError) {
-      console.error('Failed to generate dream:', nextError)
+      if (requestedId) await Promise.allSettled([loadSessionDetail(requestedId), loadBootstrap(true)])
       setGenerating(false)
       setError(nextError instanceof Error ? nextError.message : 'Failed to generate dream')
     }
-  }, [activeSessionId, agentId, focus, loadBootstrap, selectedModel, selectedProvider, type, userNote])
+  }, [activeSessionId, agentId, focus, loadBootstrap, loadSessionDetail, selectedModel, selectedProvider, type, userNote])
 
   const handleSave = useCallback(async () => {
     if (!activeSessionId) return
@@ -532,7 +543,7 @@ export function DreamJournal({ agentId, agentName }: DreamJournalProps) {
                     variant="outline"
                     className="h-8 flex-1 gap-2 font-bold text-[10px] uppercase tracking-wider border-border/40"
                     onClick={() => void handleGenerate(true)}
-                    disabled={!activeSessionId || generating || saving}
+                    disabled={!activeSessionId || generating || saving || detail?.session?.status === 'saved'}
                   >
                     <RefreshCw className="h-3.5 w-3.5" />
                     Regen
@@ -625,6 +636,11 @@ export function DreamJournal({ agentId, agentName }: DreamJournalProps) {
           </div>
 
           <div className="flex-1 overflow-y-auto scrollbar-thin p-8">
+            {mode === 'compose' && detail?.session?.status === 'failed' && (
+              <p role="status" className="mb-3 text-sm">
+                {STAGE_LABELS[detail.session.latestStage]} failed. {detail.session.failureReason}
+              </p>
+            )}
             {mode === 'compose' ? (
                generating || (detail?.session?.status === 'generating' && !latestDream) ? (
                 <DreamSkeleton stageLabel={activeStage} stillWorking={stillWorking} />
@@ -635,7 +651,7 @@ export function DreamJournal({ agentId, agentName }: DreamJournalProps) {
                   <MoonStar className="h-10 w-10 mb-4 text-muted-foreground" />
                   <div className="text-sm font-semibold">{detail?.session?.status === 'failed' ? 'Session Ended' : 'No Active Dream'}</div>
                   <div className="text-xs text-muted-foreground mt-1 max-w-sm text-center">
-                    {detail?.session?.failureReason || 'Generation moves immediately into a session-backed workspace. Start from the left column.'}
+                    {detail?.session?.status === 'failed' ? 'Use Regen to try again.' : 'Generation moves immediately into a session-backed workspace. Start from the left column.'}
                   </div>
                 </div>
                )

@@ -11,7 +11,7 @@ import { setTimeout as delay } from 'node:timers/promises'
 const host = '127.0.0.1'
 export const stockModel = 'hf.co/unsloth/Qwen3.5-9B-GGUF:IQ4_XS'
 
-export async function startStockOllama(register, { logPath, port = 11436, models = join(homedir(), '.ollama', 'models') }) {
+export async function startStockOllama(register, { logPath, port = 11436, context = '4096', models = join(homedir(), '.ollama', 'models') }) {
   const model = stockModel
   const requests = []
   const runnerUrl = `http://${host}:${port}`
@@ -22,7 +22,7 @@ export async function startStockOllama(register, { logPath, port = 11436, models
     env: {
       ...process.env, OLLAMA_HOST: `${host}:${port}`,
       OLLAMA_MODELS: models,
-      OLLAMA_NO_CLOUD: '1', OLLAMA_CONTEXT_LENGTH: '4096', OLLAMA_NUM_PARALLEL: '1',
+      OLLAMA_NO_CLOUD: '1', OLLAMA_CONTEXT_LENGTH: context, OLLAMA_NUM_PARALLEL: '1',
       OLLAMA_MAX_LOADED_MODELS: '1', OLLAMA_KEEP_ALIVE: '5m', LLAMA_ARG_CACHE_RAM: '384',
     },
   })

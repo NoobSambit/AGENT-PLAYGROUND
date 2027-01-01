@@ -122,3 +122,5 @@ The Creative tab is the agent’s long-form artifact studio. It is used to draft
 - `src/lib/repositories/creativeStudioRepository.ts`
 - `src/components/creative/CreativeStudio.tsx`
 - `src/lib/db/schema.ts`
+
+Select a session and artifact version, then expand **Inspect supplied guidance** in the pipeline panel. Open the saved Dream or Profile run to compare the original detail with the piece. Historical Dream imagery and active guidance are labeled separately.

@@ -6,6 +6,8 @@ import { PersonalityService, type TraitAnalysis } from '@/lib/services/personali
 import { KnowledgeService } from '@/lib/services/knowledgeService'
 import { collectiveIntelligenceService } from '@/lib/services/collectiveIntelligenceService'
 import { LearningService } from '@/lib/services/learningService'
+import { profileGuidance, dreamGuidance } from '@/lib/services/promptGuidance'
+import type { PromptGuidance, MessageMetadata } from '@/types/database'
 import { dreamService } from '@/lib/services/dreamService'
 import { AgentRecord, EmotionalProfile, EmotionalState, MemoryRecord } from '@/types/database'
 import { BaseMessage, SystemMessage } from '@langchain/core/messages'
@@ -33,15 +35,18 @@ export interface AgentResponse {
   qualityGate?: ChatTurnQualityReport
   execution?: LLMCallReceipt
   finality?: LLMFinality
+  promptGuidance?: MessageMetadata['promptGuidance']
   sourcePrompt?: string
   failure?: LLMRuntimeError
 }
 
 interface AgentRuntimeOverrides {
+  captureGuidance?: (blocks: PromptGuidance[]) => void
   emotionalProfile?: EmotionalProfile
   emotionalState?: EmotionalState
   libraryContext?: string
   libraryAnswerPrompt?: string
+  profileLookup?: boolean
   scopedMemory?: { records: MemoryRecord[]; recall: boolean; remember: boolean }
 }
 
@@ -148,8 +153,9 @@ export class AgentChain {
       this.memoryChain.clearCache()
       const scoped = runtimeOverrides?.scopedMemory
       const libraryAnswerPrompt = runtimeOverrides?.libraryAnswerPrompt
-      const memoryMessages = scoped?.recall || libraryAnswerPrompt ? [] : await this.memoryChain.loadMemory()
-      const scopedContext = !libraryAnswerPrompt && scoped && (scoped.recall || scoped.records.length)
+      const skipMemory = libraryAnswerPrompt || runtimeOverrides?.profileLookup
+      const memoryMessages = scoped?.recall || skipMemory ? [] : await this.memoryChain.loadMemory()
+      const scopedContext = !skipMemory && scoped && (scoped.recall || scoped.records.length)
         ? formatScopedMemoryForChat(scoped.records)
         : undefined
       if (scopedContext) memoryMessages.unshift(new SystemMessage(scopedContext))
@@ -177,7 +183,7 @@ export class AgentChain {
         reasoning: result.reasoning || '',
         toolsUsed: result.toolsUsed || [],
         memoryUsed: memoryMessages.length - Number(Boolean(scopedContext)) + (scopedContext ? scoped?.records.length ?? 0 : 0),
-        memoryFactIds: libraryAnswerPrompt ? [] : scoped?.records.map(({ id }) => id),
+        memoryFactIds: skipMemory ? [] : scoped?.records.map(({ id }) => id),
         personalityAnalyses,
         ...(config.finalAnswer ? { sourcePrompt: systemPrompt } : {}),
       }
@@ -314,7 +320,7 @@ export class AgentChain {
 
     // Get personality context
     const personalityContext = this.getPersonalityContext(_agent)
-    const enhancementContext = await this.buildEnhancementContext(_agent, userInput)
+    const enhancementContext = await this.buildEnhancementContext(_agent, userInput, runtimeOverrides?.captureGuidance)
     const styleDirectives = deriveTurnStyleDirectives(userInput)
 
     return baseChain.createEnhancedSystemPrompt({
@@ -613,8 +619,7 @@ export class AgentChain {
     }
   }
 
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  private async buildEnhancementContext(agent: any, userInput?: string): Promise<{
+  private async buildEnhancementContext(agent: AgentRecord, userInput?: string, capture?: AgentRuntimeOverrides['captureGuidance']): Promise<{
     psychologicalContext?: string
     dreamContext?: string
     knowledgeContext?: string
@@ -624,15 +629,20 @@ export class AgentChain {
       console.error('Error building learning context:', error)
       return undefined
     })
-    const psychologicalContext = agent.psychologicalProfile
-      ? [
+    const profile = agent.psychologicalProfile
+      ? profileGuidance(agent.psychologicalProfile, [
           agent.psychologicalProfile.summary,
           `Attachment style: ${agent.psychologicalProfile.attachmentStyle}`,
           `Conflict style: ${agent.psychologicalProfile.communicationStyle.conflictStyle}`,
           `Emotional intelligence: ${(agent.psychologicalProfile.emotionalIntelligence * 100).toFixed(0)}%`,
-        ].join('\n')
+        ].join('\n'))
       : undefined
-    const dreamContext = dreamService.buildPromptContext(agent)
+    const impression = dreamService.getActiveImpression(agent)
+    const excerpt = dreamService.buildPromptContext(agent, impression)
+    const dream = impression && excerpt ? dreamGuidance(impression, excerpt) : undefined
+    capture?.([...(profile ? [profile] : []), ...(dream ? [dream] : [])])
+    const psychologicalContext = profile?.text
+    const dreamContext = dream?.text
 
     if (!userInput || userInput.trim().length < 6) {
       return { psychologicalContext, dreamContext, learningContext }

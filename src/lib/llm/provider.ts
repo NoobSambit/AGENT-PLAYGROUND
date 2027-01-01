@@ -24,6 +24,8 @@ export interface GenerateTextOptions {
   maxTokens?: number
   timeoutMs?: number
   providerInfo?: LLMProviderInfo | null
+  context?: number
+  json?: boolean
   finalAnswer?: boolean
 }
 
@@ -49,6 +51,7 @@ export async function generateText({
   maxTokens = 1000,
   timeoutMs = 60000,
   providerInfo: providerOverride = null,
+  context, json,
   finalAnswer = false,
 }: GenerateTextOptions): Promise<{ content: string; providerInfo: LLMProviderInfo; execution: LLMCallReceipt; finality?: LLMFinality }> {
   const runtime = providerOverride ? await resolveProviderInfoModel(providerOverride) : await resolveLLMRuntime()
@@ -86,8 +89,9 @@ export async function generateText({
           model,
           messages,
           stream: false,
-          ...(finalAnswer ? { think: false } : {}),
-          options: { temperature, num_predict: maxTokens },
+          ...(json ? { format: 'json' } : {}),
+          ...(finalAnswer || context ? { think: false } : {}),
+          options: { temperature, num_predict: maxTokens, ...(context ? { num_ctx: context } : {}) },
         }),
         signal,
       })
@@ -95,6 +99,10 @@ export async function generateText({
 
     if (!response.ok) {
       const detail = await response.text()
+      if (context && [408, 504].includes(response.status)) {
+        recordLLMCall(runtime, runtime, null)
+        throw executionFailure(runtime, 'LLM_INVOCATION_TIMEOUT', 'The provider timed out.')
+      }
       if (provider === 'ollama' && (response.status === 404 || /unable to load|failed to load|could not load/i.test(detail))) {
         recordLLMCall(runtime, runtime, null)
         throw executionFailure(runtime, 'OLLAMA_MODEL_LOAD_FAILED',

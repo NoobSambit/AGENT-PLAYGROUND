@@ -157,3 +157,11 @@ Legacy simulation compatibility routes still exist:
 - `GET /api/scenarios` also returns `analytics` with best interventions, common quality flags, and playbook notes.
 - `POST /api/scenarios` requires `agentId`, `branchPointId`, `branchPointKind`, and `intervention`, then returns a saved `scenarioRun`.
 - `GET /api/scenarios/[id]` returns one persisted scenario run with branch context, turn diffs, comparison output, and additive `qualityStatus`, `qualityScore`, `promptVersion`, `validation`, and `evaluation` fields when the run was created by the upgraded pipeline.
+
+### Dream and Profile attempts
+
+Generation and execution return the session or run detail, including terminal failures. Check `status`, `qualityStatus`, `latestStage`, `failureReason`, `retryable`, `completedAt` and `attempt`. An overlapping or superseded attempt returns 409 with `attempt_conflict` and the logical ID. Fetch current detail before retrying. See [attempt fields](api/README.md#attempt-fields).
+
+### Supplied guidance
+
+`GET /api/agents/[id]/dream/saved/[dreamId]` returns `{ dream }` for a saved Dream owned by the agent. Drafts, missing IDs and another agent's records return 404. For a Profile source use `GET /api/agents/[id]/profile/runs/[runId]`. [Output snapshots](api/README.md#output-snapshots) retain the historical IDs.

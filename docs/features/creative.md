@@ -189,3 +189,9 @@ It:
 - publishes at least one final artifact for rendering inspection
 
 This is the expected local regression check for future Creative changes.
+
+### Guidance provenance
+
+Dream and Profile system directives are independent of the ten ranked context cards. Drafts record both sets. A revision records the directives and the six cards sent for revision. Final and published versions inherit the corresponding artifact snapshot. A saved Dream may appear as historical material after its active impression expires.
+
+For compatible briefs the generator asks for an image from active Dream guidance shown through an action. Inspect the actual words separately. Ollama draft, revision and editor calls use the configured context, disabled thinking and a bounded token-based deadline. Promotion assigns a new ID after copying quality fields so the earlier version remains available.

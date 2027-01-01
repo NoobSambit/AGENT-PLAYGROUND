@@ -64,3 +64,9 @@ Step 01 runs with Node.js and npm using the checked-in synthetic audit bundles. 
 - Run `npm run build` for non-trivial changes.
 - Run `npm run dream:evaluate` when Dream Workspace prompts, quality heuristics, or behavior tinting change.
 - If the change affects persistence, run `npm run db:verify-parity` against a representative export.
+
+### Dream and Profile recovery
+
+`npm run quality:verify-fixes -- --through=6` adds isolated HTTP and PostgreSQL tests with a stub Ollama server. Run `node scripts/quality/run-stock-attempts.mjs profile` and then `node scripts/quality/run-stock-attempts.mjs dream` separately for the installed Qwen 3.5 9B IQ4_XS model. Each starts a temporary app and database, sets the evaluator URL, model and provider, and verifies detail and workspace readback. Allow time for the ten interview turns and seven Dream cases. Wait for cleanup before lint or build because the temporary app lives under `tmp/`.
+
+`npm run quality:verify-fixes -- --through=7` adds the Rowan and Dana producer-to-consumer replays. Run `node scripts/quality/check-guidance-browser.mjs` for the historical inspectors and `node scripts/quality/run-stock-guidance.mjs` for live Chat and Creative against controlled producers. Run `node scripts/quality/run-stock-attempts.mjs profile --guidance` and `node scripts/quality/run-stock-attempts.mjs dream --guidance` separately for live producers and consumers. Use `node scripts/quality/run-stock-attempts.mjs creative` for the isolated Creative evaluator.

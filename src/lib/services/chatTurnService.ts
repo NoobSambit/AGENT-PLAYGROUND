@@ -16,6 +16,7 @@ import {
   AgentRecord,
   AgentStats,
   MessageRecord,
+  type PromptGuidance,
   type ChatPromptState,
   type ChatTurnStage,
   type CreateMessageData,
@@ -33,7 +34,6 @@ import { PersonalityEventService } from './personalityEventService'
 import { PersonalityService } from './personalityService'
 import { LearningService } from './learningService'
 import { buildMessageRenderData } from '@/lib/chat/rendering'
-import { dreamService } from './dreamService'
 import { MemoryGraphService } from './memoryGraphService'
 import { applyChatTurnQualityGate, type ChatTurnQualityReport } from './outputQuality/chatTurnQuality'
 import type { MemoryRecord } from '@/types/database'
@@ -103,6 +103,13 @@ function extractTopicsFromText(text: string): string[] {
   }
 
   return topics
+}
+
+// Earlier answers and their memory summaries may describe a superseded run.
+function asksForCurrentProfile(prompt: string) {
+  return /\byour (?:current |active )?(?:psychological )?profile\b/i.test(prompt)
+    && /\b(current(?:ly)?|active|right now|today)\b/i.test(prompt)
+    && !/\b(previous|earlier|before|compare|changed?|history|used to)\b/i.test(prompt)
 }
 
 function isLikelyQuestion(text: string): boolean {
@@ -235,6 +242,8 @@ export class ChatTurnService {
 
     const sourceRequest = libraryAnswerRequest(prompt)
     let libraryContext: LibraryConsumerContext | undefined
+    let blocks: PromptGuidance[] = []
+    const promptGuidance: NonNullable<AgentResponse['promptGuidance']> = []
     const promptSources: NonNullable<LibraryConsumerContext['metadata']['libraryPromptSources']> = []
     const llmConfig: LLMConfig = {
       provider: providerInfo.provider,
@@ -243,6 +252,7 @@ export class ChatTurnService {
       finalAnswer: true,
       timeoutMs: 45_000,
       onPrompt: (system, stage) => {
+        promptGuidance.push({ stage, blocks: blocks.filter(block => system.includes(block.text)) })
         if (!libraryContext) return
         const sources = (libraryContext.packet?.items ?? [])
           .filter(item => system.includes(item.promptText))
@@ -260,7 +270,8 @@ export class ChatTurnService {
         MemoryService.getScopedChatMemories(agentId),
       ])
       scopedFacts = extractScopedChatFacts(prompt, memories)
-      const recalled = selectScopedChatFacts(prompt, memories)
+      const profileLookup = Boolean(agent.psychologicalProfile) && asksForCurrentProfile(prompt)
+      const recalled = profileLookup ? [] : selectScopedChatFacts(prompt, memories)
       const scopedRecall = isScopedRecall(prompt, recalled) || scopedFacts.some(({ scope }) => scope === 'hypothetical')
       conversationHistory = previous
         .filter((message) => message.id !== userId && isUsableChatMessage(message))
@@ -268,7 +279,7 @@ export class ChatTurnService {
         .reverse()
         .map((message) => ({ role: message.type === 'user' ? 'user' : 'assistant', content: message.content }))
 
-      if (scopedRecall || sourceRequest) conversationHistory = []
+      if (scopedRecall || profileLookup || sourceRequest) conversationHistory = []
       const appraisal = emotionalService.appraiseConversationTurn({
         agent, userMessage: prompt, recentMessages: conversationHistory, linkedMessageId: userId,
       })
@@ -283,10 +294,12 @@ export class ChatTurnService {
         })
       }
       response = await agentChain.generateResponse(prompt, conversationHistory, llmConfig, {
+        captureGuidance: supplied => { blocks = supplied },
         emotionalProfile: agent.emotionalProfile,
         emotionalState: appraisal.emotionalState,
         libraryContext: libraryContext?.promptBlock,
         libraryAnswerPrompt: sourceRequest ? buildLibraryAnswerPrompt(sourceRequest, libraryContext?.packet?.promptText) : undefined,
+        profileLookup,
         scopedMemory: { records: recalled, recall: scopedRecall, remember: isRememberRequest(prompt) },
       })
     } catch {
@@ -362,6 +375,7 @@ export class ChatTurnService {
         }
         const accepted: AgentResponse = {
           ...response,
+          promptGuidance,
           response: qualityGate.finalResponse,
           execution: qualityGate.execution,
           finality: qualityGate.finality,
@@ -474,7 +488,7 @@ export class ChatTurnService {
 ${receipt}` }
     }
 
-    const activeDreamImpression = dreamService.getActiveImpression(agent)
+    const activeDreamImpression = response.promptGuidance?.flatMap(call => call.blocks).find(block => block.kind === 'impression')
     const appraisal = emotionalService.appraiseConversationTurn({
       agent, userMessage: prompt, recentMessages: conversationHistory, linkedMessageId: userMessage.id,
     })
@@ -525,6 +539,7 @@ ${receipt}` }
           phase: event.phase,
           source: event.source,
         })),
+        promptGuidance: response.promptGuidance,
         ...(activeDreamImpression ? {
           dreamImpression: {
             sourceDreamId: activeDreamImpression.sourceDreamId,

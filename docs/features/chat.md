@@ -42,3 +42,9 @@ Chat prompt assembly can now layer:
 - active dream residue
 
 Dream residue must remain subordinate to persona and profile. It can bias emphasis, caution, urgency, or introspection, but it must not overwrite identity.
+
+### Dream and Profile guidance
+
+Chat records matching excerpts at dispatch for generation, tools and repair. A source-only call can omit both. Expiration during inference or a subsequent Profile activation leaves the assistant message's recorded IDs unchanged. The presence of a block alone cannot establish that the answer changed.
+
+For direct questions about the agent's current profile, Chat excludes prior replies and memory excerpts that could repeat a superseded score. Questions comparing previous and current profiles retain conversational context. Stored messages are unchanged.

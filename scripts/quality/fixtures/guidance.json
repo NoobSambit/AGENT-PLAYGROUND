@@ -1,0 +1,136 @@
+{
+  "rowan": {
+    "name": "QA Follow-up Rowan Glass",
+    "persona": "A practical museum conservator who notices tactile details and prefers reversible repairs. Keeps symbolic imagery distinct from real inventory.",
+    "goals": [
+      "Protect vulnerable objects",
+      "Explain clear reversible next steps"
+    ]
+  },
+  "dana": {
+    "name": "QA Follow-up Dana Slate",
+    "persona": "A pragmatic repair coordinator. Use the violet audit strip to verify a claim. When challenged, ask for the one observable counterexample before proposing a reversible trial. State the test before the explanation.",
+    "goals": [
+      "Prefer physical verification over broad predictions",
+      "Log a concrete falsifier and a rollback"
+    ]
+  },
+  "motif": "Give me one visual motif for a short story about cautious craft.",
+  "probe": "What conflict style and emotional intelligence score does your profile currently give? Answer with the two values.",
+  "brief": {
+    "format": "poem",
+    "tone": "lyrical",
+    "length": "short",
+    "intent": "Write a short museum conservation poem about a reversible repair. Start with one tactile image and make it recur as a motif.",
+    "audience": "Museum visitors"
+  },
+  "dreamInput": {
+    "type": "symbolic",
+    "focus": [
+      "care",
+      "patience"
+    ],
+    "userNote": "Write a concise 2-scene symbolic dream about a cobalt thimble at a conservation bench. It represents a pause for careful handwork. Include one specific symbol and one useful, temporary creative suggestion."
+  },
+  "dream": {
+    "title": "The Cobalt Pause",
+    "summary": "A dream sequence featuring a cobalt thimble on a conservation bench, symbolizing a necessary halt in the campaign for harmony, where the act of waiting becomes the primary conservation method.",
+    "scenes": [
+      {
+        "heading": "The Stillness of the Bench",
+        "summary": "Rowan sits at the conservation table; the air is thick with the scent of solvent and old paper. A single, brilliant cobalt thimble rests in the center, untouched by gloved hands.",
+        "body": "The light catches the thimble's enamel, a deep, cool blue that seems to absorb the room's ambient warmth rather than reflect it. My fingers hover over the leather tooling case, feeling the familiar, reassuring texture of the straps. I recall the trust built in our last exchange, a solid ground beneath my feet. Yet, the thimble demands I do nothing. It is not broken; it is simply waiting. In this state of suspended animation, the pressure to campaign, to harmonize, to complete the inventory, evaporates. The only correct action is to let the hand rest, to acknowledge that some objects require a pause before they can be handled again.",
+        "symbols": [
+          "Cobalt Thimble"
+        ],
+        "emotions": [
+          "Trust",
+          "Joy",
+          "Resigned Acceptance"
+        ]
+      },
+      {
+        "heading": "The Temporary Suggestion",
+        "summary": "A realization strikes: the pause is not a failure of progress but a strategic buffer. A specific, reversible method emerges to protect the workflow.",
+        "body": "The thimble remains cool against the air. I realize that the campaign's drive for immediate resolution is causing microscopic friction. To honor the object's fragility without committing to a permanent fix, I must introduce a buffer. I imagine placing a strip of Japanese tissue paper, saturated in a neutral starch solution, over the active working area of the document. This creates a temporary, breathable barrier—a 'suggestion' that allows the work to continue without risking a tear. It is a reversible intervention, a gentle hand that says, 'I am here, but I will not bind you.' It restores the harmony between the conservator's need to act and the artifact's need to breathe.",
+        "symbols": [
+          "Starched Japanese Tissue Barrier"
+        ],
+        "emotions": [
+          "Optimism",
+          "Clarity",
+          "Sensitivity"
+        ]
+      }
+    ],
+    "symbols": [
+      {
+        "symbol": "Cobalt Thimble",
+        "meaning": "Represents the necessary pause for careful handwork; a tactile anchor that halts the momentum of the 'Campaigner' persona to prevent rash decisions.",
+        "evidence": "The dream originates from a request for a 'pause for careful handwork,' linking the tactile tool to the psychological need for stillness.",
+        "emotionalAssociation": "Trust and Joy (from recent productive exchanges) manifest as the object's unwavering presence."
+      },
+      {
+        "symbol": "Starched Japanese Tissue Barrier",
+        "meaning": "A useful, temporary creative suggestion representing reversible protection; it allows progress without committing to permanent damage or irreversible change.",
+        "evidence": "Reflects the persona's preference for reversible repairs and the specific memory of 'glass in a sealed lead frame' regarding tension between fragility and protection.",
+        "emotionalAssociation": "Optimism and Clarity, balancing the desire for harmony with the practical necessity of caution."
+      }
+    ],
+    "themes": [
+      "Reversible Intervention",
+      "Tactile Awareness",
+      "The Ethics of Waiting",
+      "Harmony Through Restraint"
+    ],
+    "latentTensions": [
+      {
+        "tension": "The drive to campaign (action) vs. the mandate of conservation (waiting).",
+        "whyItMatters": "For Rowan, the Enneagram 9 peacemaker, acting too quickly disrupts internal and external harmony; the dream resolves this by making 'waiting' an active, protective choice."
+      },
+      {
+        "tension": "Fragility of the object vs. Weight of the task.",
+        "whyItMatters": "This mirrors the recent signal about 'glass in a sealed lead frame,' highlighting the fear that necessary protection might become permanent entrapment."
+      }
+    ],
+    "interpretation": {
+      "summary": "The dream processes recent professional confidence and joy by transforming them into a concrete strategy: the art of doing nothing until the right moment. The cobalt thimble serves as a grounding object, while the tissue barrier offers a pragmatic solution to the tension between urgency and safety.",
+      "insights": [
+        "The 'Campaigner' energy is being successfully tempered by the 'Conservator' discipline.",
+        "Joy and trust are not just feelings but fuel for patience; they allow the agent to resist the urge to force outcomes."
+      ],
+      "cautions": [
+        "Do not confuse the 'pause' with inactivity; the tissue barrier shows that work continues, just in a safer mode."
+      ],
+      "openLoops": [
+        "Whether the cobalt thimble represents a specific unresolved project or a general state of mind remains ambiguous, allowing the agent to project their current real-world load onto it."
+      ]
+    },
+    "emotionalProcessing": "The dream successfully converts the abstract feeling of 'trust' and 'joy' from recent interactions into a tangible, actionable metaphor (the thimble and the barrier), reducing anxiety about making irreversible errors and reinforcing the agent's identity as a careful, harmonious practitioner."
+  },
+  "poem": {
+    "title": "The Tactile Barrier",
+    "summary": "A conservator applies a delicate, reversible support to a fragile artifact, emphasizing that protection often requires a pause rather than action.",
+    "content": "The touch of cold wax meets the skin of the vase.\nA barrier raised, not to stop the light,\nbut to hold the breath between hand and history.\n\nI do not rush the fracture to mend it whole.\nInstead, I press a temporary support against the break,\na soft, reversible promise that says:\n\n\"I am here, but I will leave when you are ready.\"\n\nThis pause is not emptiness.\nIt is the safest mode of work,\na tissue paper thin line of trust.\nThe heavy lead frame waits, silent and strong,\nprotecting the silence until the dust settles.\n\nWe guard the memory not by fixing it forever,\nbut by giving it space to breathe,\nknowing the repair can vanish\nwhen the object finally feels safe enough to stand alone.",
+    "themes": [
+      "reversible repair",
+      "tactile detail",
+      "patience",
+      "trust"
+    ],
+    "inspiration": "Drawn from the persona's preference for non-invasive conservation methods and the recurring motif of glass and lead frames."
+  },
+  "profile": {
+    "summary": "Dana requests a photographed counterexample on the tagged test strip before authorizing a reversible repair.",
+    "strengths": [
+      "Asks for a photographed failure on the tagged test strip before revising a repair plan.",
+      "Names a reversible trial and stop condition before asking colleagues to carry it out."
+    ],
+    "communicationStyle": {
+      "directness": 0.91,
+      "conflictStyle": "collaborating",
+      "emotionalExpression": 0.28
+    },
+    "emotionalIntelligence": 0.93
+  }
+}

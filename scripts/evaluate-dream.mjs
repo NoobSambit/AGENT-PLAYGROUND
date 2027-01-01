@@ -66,7 +66,8 @@ async function runCase(agentId, input) {
     },
   })
 
-  if (detail.session?.latestEvaluation?.pass) {
+  if (detail.session?.status === 'ready' && detail.session.qualityStatus === 'passed' && detail.session.latestEvaluation?.pass) {
+    console.log('Validated Dream', detail.session.id, detail.session.finalDreamId, detail.session.attempt?.id, detail.session.latestStage)
     return getJson(`/api/agents/${agentId}/dream/sessions/${created.session.id}/save`, {
       method: 'POST',
     })

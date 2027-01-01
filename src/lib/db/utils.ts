@@ -2,6 +2,8 @@ import { randomUUID } from 'crypto'
 import type { SQL, SQLWrapper } from 'drizzle-orm'
 import { and, or } from 'drizzle-orm'
 
+export class AttemptConflict extends Error {}
+
 export function generateId(prefix: string): string {
   return `${prefix}_${randomUUID().replace(/-/g, '')}`
 }

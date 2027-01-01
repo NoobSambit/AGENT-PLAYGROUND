@@ -1,7 +1,8 @@
 import { getPersistenceMode, readsFromPostgres, writesToFirestore, writesToPostgres } from '@/lib/db/persistence'
-import { generateId } from '@/lib/db/utils'
+import { AttemptConflict, generateId } from '@/lib/db/utils'
 import type { LLMProviderInfo } from '@/lib/llmConfig'
-import { generateText } from '@/lib/llm/provider'
+import { withPostgresTransaction } from '@/lib/db/client'
+import { expired, failureReason, InvalidOutput, newAttempt, stageGenerator, type StageGenerator } from '@/lib/llm/attempt'
 import { resolveLLMRuntime, resolveProviderInfoModel } from '@/lib/llm/runtime'
 import { LibraryCandidateExtractor } from '@/lib/services/libraryCandidateExtractor'
 import { FeatureContentRepository } from '@/lib/repositories/featureContentRepository'
@@ -110,12 +111,14 @@ const QUALITY_THRESHOLDS = {
   rationaleCompleteness: 75,
 }
 
-function isLocalBaselineProvider(providerInfo: LLMProviderInfo) {
-  return providerInfo.provider === 'ollama' && /qwen2\.5:7b|llama3\.2/i.test(providerInfo.model)
-}
-
-function getInterviewQuestionLimit(providerInfo: LLMProviderInfo) {
-  return isLocalBaselineProvider(providerInfo) ? 1 : 2
+// Keep full IDs in storage. Bind short, run-local aliases only on the wire.
+function evidencePrompt(prompt: string, signals: ProfileEvidenceSignal[]) {
+  const compact = signals.reduce((text, signal, i) => text.replaceAll(signal.id, `E${i + 1}`), prompt)
+  return {
+    compact,
+    restore: (text: string) => text.replace(/"E(\d+)"/g, (original, index) =>
+      signals[Number(index) - 1] ? JSON.stringify(signals[Number(index) - 1].id) : original),
+  }
 }
 
 function buildCompactEvidenceBlock(evidenceSignals: ProfileEvidenceSignal[], limit: number) {
@@ -125,35 +128,13 @@ function buildCompactEvidenceBlock(evidenceSignals: ProfileEvidenceSignal[], lim
     .join('\n')
 }
 
-function buildCompactInterviewBlock(turns: ProfileInterviewTurn[], limit: number) {
-  return turns
-    .slice(-limit)
-    .map((turn, index) => [
-      `Turn ${index + 1} [${turn.stage}]`,
-      `Q: ${summarizeText(turn.question, 160)}`,
-      `A: ${summarizeText(turn.answer, 220)}`,
-      `Refs: ${(turn.evidenceRefs || []).slice(0, 5).join(', ') || 'none'}`,
-    ].join('\n'))
-    .join('\n\n')
-}
-
 function buildCompactStageFindingsBlock(stageFindings: ProfileStageFinding[]) {
   return stageFindings
-    .map((finding, index) => {
-      const claimBlock = (finding.claims || [])
-        .slice(0, 3)
-        .map((claim) => `${summarizeText(claim.claim, 140)} [${claim.evidenceRefs.slice(0, 4).join(', ')}]`)
-        .join(' | ')
-
-      return [
-        `${index + 1}. ${finding.stage}: ${summarizeText(finding.summary, 200)}`,
-        claimBlock ? `Claims: ${claimBlock}` : '',
-        finding.communicationHints.length ? `Communication hints: ${finding.communicationHints.slice(0, 2).join(' | ')}` : '',
-        finding.mbtiHints.length ? `MBTI hints: ${finding.mbtiHints.slice(0, 2).join(' | ')}` : '',
-        finding.enneagramHints.length ? `Enneagram hints: ${finding.enneagramHints.slice(0, 2).join(' | ')}` : '',
-      ].filter(Boolean).join('\n')
-    })
-    .join('\n\n')
+    .map(finding => [
+      `${finding.stage}: ${summarizeText(finding.summary, 140)} [${(finding.evidenceRefs ?? []).join(',')}]`,
+      ...(finding.claims || []).slice(0, 3).map(c => `${summarizeText(c.claim, 100)} [${c.evidenceRefs.join(',')}]`),
+    ].join(' '))
+    .join('\n')
 }
 
 function createRawModelOutput(text: string): OutputQualityRawModelOutput {
@@ -813,25 +794,6 @@ function buildProfileLibraryCandidates(agent: AgentRecord, profile: Psychologica
   ].filter(Boolean)
 }
 
-function defaultQualityEvaluation(summary = 'Evaluation unavailable; using bounded fallback scores.'): ProfileQualityEvaluation {
-  return {
-    overallScore: 74,
-    pass: false,
-    dimensions: {
-      evidenceGrounding: { score: 74, rationale: summary },
-      consistency: { score: 74, rationale: summary },
-      distinctiveness: { score: 72, rationale: summary },
-      communicationUsefulness: { score: 72, rationale: summary },
-      rationaleCompleteness: { score: 74, rationale: summary },
-    },
-    strengths: [],
-    weaknesses: ['Quality evaluation fell back to a default score.'],
-    repairInstructions: ['Tighten the rationale and make the profile more distinct from generic defaults.'],
-    evaluatorSummary: summary,
-    hardFailureFlags: ['profile_evaluation_unavailable'],
-  }
-}
-
 export class ProfileAnalysisService {
   async getBootstrap(agentId: string): Promise<ProfileBootstrapPayload> {
     const agent = await AgentService.getAgentById(agentId)
@@ -840,7 +802,7 @@ export class ProfileAnalysisService {
     }
 
     const [recentRuns, lastEvent, communicationFingerprint, messages] = await Promise.all([
-      this.listRuns(agentId, 8),
+      this.listRuns(agentId, 8).then(rows => Promise.all(rows.map(row => this.recoverRun(row)))),
       PersonalityEventService.getLatestByAgent(agentId),
       CommunicationFingerprintService.buildSnapshot(agent),
       MessageService.getMessagesByAgentId(agentId),
@@ -901,6 +863,28 @@ export class ProfileAnalysisService {
     return this.saveRun(run)
   }
 
+  private async recoverRun(record: ProfileAnalysisRun): Promise<ProfileAnalysisRun> {
+    if (record.status === 'failed' && record.qualityStatus === 'pending') {
+      return { ...record, qualityStatus: 'failed', retryable: true, failureReason: 'Evaluation incomplete.' }
+    }
+    if (record.status !== 'running' || !expired(record)) return record
+    const now = new Date().toISOString()
+    const failed: ProfileAnalysisRun = {
+      ...record, status: 'failed', qualityStatus: 'failed', retryable: true,
+      failureReason: 'Attempt expired before completion.', completedAt: now, updatedAt: now,
+    }
+    try {
+      await this.saveRun(failed, record)
+      await this.savePipelineEvent(record.agentId, makePipelineEvent(
+        record.id, record.latestStage, 'failed', 'Attempt expired before completion.', { attempt: record.attempt }
+      ))
+      return failed
+    } catch (error) {
+      if (!(error instanceof AttemptConflict)) throw error
+      return await ProfileAnalysisRepository.getRun(record.id) ?? record
+    }
+  }
+
   async getRunDetail(agentId: string, runId: string): Promise<{
     run: ProfileAnalysisRun | null
     interviewTurns: ProfileInterviewTurn[]
@@ -917,7 +901,7 @@ export class ProfileAnalysisService {
         return { run: null, interviewTurns: [], pipelineEvents: [] }
       }
 
-      return { run, interviewTurns, pipelineEvents }
+      return { run: await this.recoverRun(run), interviewTurns, pipelineEvents }
     }
 
     return getProfileAnalysisRunDetailFromFirestore(agentId, runId)
@@ -942,8 +926,10 @@ export class ProfileAnalysisService {
       ? await resolveProviderInfoModel(providerInfo)
       : await resolveLLMRuntime()
 
+    if (existing.status !== 'draft' && existing.status !== 'failed') throw new AttemptConflict()
+    const attempt = newAttempt()
     let run: ProfileAnalysisRun = {
-      ...existing,
+      ...makeRun(agentId), id: existing.id, createdAt: existing.createdAt, attempt,
       status: 'running',
       qualityStatus: 'pending',
       latestStage: 'evidence',
@@ -955,10 +941,17 @@ export class ProfileAnalysisService {
       updatedAt: new Date().toISOString(),
       failureReason: undefined,
     }
-    run = await this.saveRun(run)
+    run = await this.saveRun(run, existing)
 
     const pipelineEvents: ProfilePipelineEvent[] = []
     const interviewTurns: ProfileInterviewTurn[] = []
+
+    const generate = stageGenerator(resolvedProvider, attempt, async stage => {
+      run = await this.saveRun({
+        ...run, attempt, latestStage: stage as ProfileAnalysisStage,
+        transcriptCount: interviewTurns.length, updatedAt: new Date().toISOString(),
+      })
+    })
 
     try {
       const evidenceSignals = await this.buildEvidenceSignals(agent)
@@ -981,7 +974,6 @@ export class ProfileAnalysisService {
       let turnOrder = 1
       let interviewHistory: Array<{ role: 'user' | 'assistant'; content: string }> = []
       let stageFindings: ProfileStageFinding[] = []
-      const questionLimit = getInterviewQuestionLimit(resolvedProvider)
 
       for (const stageConfig of INTERVIEW_STAGES) {
         const stageCallStart = resolvedProvider.calls.length
@@ -992,12 +984,12 @@ export class ProfileAnalysisService {
         })
 
         const stageTurns: ProfileInterviewTurn[] = []
-        for (const question of stageConfig.questions.slice(0, questionLimit)) {
+        for (const question of stageConfig.questions.slice(0, 2)) {
           const turnCallStart = resolvedProvider.calls.length
-          const answer = await this.askAgentInterviewQuestion(agent, question, interviewHistory, evidenceSignals, resolvedProvider)
+          const answer = await this.askAgentInterviewQuestion(agent, question, interviewHistory, evidenceSignals, generate, stageConfig.stage)
           const executed = resolvedProvider.calls[turnCallStart]?.executed
           const turn: ProfileInterviewTurn = {
-            id: generateId('profile_turn'),
+            id: generateId('profile_turn'), attemptId: attempt.id,
             runId: run.id,
             stage: stageConfig.stage,
             order: turnOrder++,
@@ -1018,7 +1010,7 @@ export class ProfileAnalysisService {
           ].slice(-10) as Array<{ role: 'user' | 'assistant'; content: string }>
         }
 
-        const finding = await this.extractStageFinding(stageConfig.title, stageConfig.stage, evidenceSignals, stageTurns, resolvedProvider)
+        const finding = await this.extractStageFinding(stageConfig.title, stageConfig.stage, evidenceSignals, stageTurns, generate)
         stageFindings = [...stageFindings, finding]
         run = await this.saveRun({
           ...run,
@@ -1066,8 +1058,7 @@ export class ProfileAnalysisService {
         agent,
         evidenceSignals,
         stageFindings,
-        interviewTurns,
-        resolvedProvider,
+        generate,
         libraryContext.promptBlock
       )
       libraryContext = await recordLibraryConsumerUsage({
@@ -1084,7 +1075,7 @@ export class ProfileAnalysisService {
       })
       const evaluationStart = resolvedProvider.calls.length
       let evaluation = validation.pass
-        ? await this.evaluateProfile(agent, profile, evidenceSignals, stageFindings, resolvedProvider)
+        ? await this.evaluateProfile(agent, profile, evidenceSignals, stageFindings, generate)
         : this.createBlockedEvaluation(validation)
       let evidenceCoverage = computeEvidenceCoverage(profile)
 
@@ -1132,7 +1123,7 @@ export class ProfileAnalysisService {
           updatedAt: new Date().toISOString(),
         })
         const repairStart = resolvedProvider.calls.length
-        const repairedResult = await this.repairProfile(agent, profile, evaluation, stageFindings, evidenceSignals, resolvedProvider)
+        const repairedResult = await this.repairProfile(agent, profile, evaluation, stageFindings, evidenceSignals, generate)
         profile = repairedResult.profile
         validation = this.validateProfileRun({
           profile,
@@ -1141,7 +1132,7 @@ export class ProfileAnalysisService {
           sourceRefs,
         })
         evaluation = validation.pass
-          ? await this.evaluateProfile(agent, profile, evidenceSignals, stageFindings, resolvedProvider)
+          ? await this.evaluateProfile(agent, profile, evidenceSignals, stageFindings, generate)
           : this.createBlockedEvaluation(validation)
         evidenceCoverage = computeEvidenceCoverage(profile)
         pipelineEvents.push(await this.savePipelineEvent(agentId, makePipelineEvent(
@@ -1211,28 +1202,33 @@ export class ProfileAnalysisService {
       const finalRunStatus: ProfileAnalysisRun['status'] = gate.pass ? 'ready' : 'failed'
       const failureReason = gate.pass
         ? undefined
-        : `Profile run blocked: ${gate.blockerReasons.join(', ')}${evidenceCoverage.blockedGroups.length ? `; missing evidence on ${evidenceCoverage.blockedGroups.join(', ')}` : ''}`
+        : 'Profile failed the quality gate. Review validation and evidence coverage before retrying.'
 
-      run = await this.saveRun({
-        ...run,
-        status: finalRunStatus,
-        qualityStatus: gate.qualityStatus,
-        qualityScore: evaluation.overallScore,
-        latestStage: gate.pass ? 'completed' : run.latestStage,
-        latestProfile: profile,
-        latestEvaluation: evaluation,
-        evidenceCoverage,
-        transcriptCount: interviewTurns.length,
-        completedAt,
-        updatedAt: completedAt,
-        failureReason,
-      })
-
-      if (gate.pass) {
-        await AgentService.updateAgent(agent.id, {
-          psychologicalProfile: profile,
+      const complete = async () => {
+        const saved = await this.saveRun({
+          ...run,
+          status: finalRunStatus, retryable: !gate.pass,
+          qualityStatus: gate.qualityStatus,
+          qualityScore: evaluation.overallScore,
+          latestStage: gate.pass ? 'completed' : run.latestStage,
+          latestProfile: profile,
+          latestEvaluation: evaluation,
+          evidenceCoverage,
+          transcriptCount: interviewTurns.length,
+          completedAt,
+          updatedAt: completedAt,
+          failureReason,
         })
+
+        if (gate.pass) {
+          const activated = await AgentService.updateAgent(agent.id, {
+            psychologicalProfile: profile,
+          })
+          if (!activated) throw new Error('Profile activation failed')
+        }
+        return saved
       }
+      run = writesToPostgres() ? await withPostgresTransaction(complete) : await complete()
 
       pipelineEvents.push(await this.savePipelineEvent(agentId, makePipelineEvent(
         run.id,
@@ -1304,21 +1300,17 @@ export class ProfileAnalysisService {
 
       return { run, interviewTurns, pipelineEvents }
     } catch (error) {
+      if (error instanceof AttemptConflict || run.status !== 'running') throw error
       const failedAt = new Date().toISOString()
+      const reason = failureReason(error)
       run = await this.saveRun({
-        ...run,
-        status: 'failed',
-        latestStage: run.latestStage,
-        failureReason: error instanceof Error ? error.message : 'Profile analysis failed',
-        updatedAt: failedAt,
+        ...run, attempt, status: 'failed', qualityStatus: 'failed', retryable: true,
+        transcriptCount: interviewTurns.length, completedAt: failedAt, updatedAt: failedAt, failureReason: reason,
       })
       pipelineEvents.push(await this.savePipelineEvent(agentId, makePipelineEvent(
-        run.id,
-        run.latestStage,
-        'failed',
-        error instanceof Error ? error.message : 'Profile analysis failed'
+        run.id, run.latestStage, 'failed', reason, { attemptId: attempt.id, attempt, executionCalls: resolvedProvider.calls }
       )))
-      throw error
+      return { run, interviewTurns, pipelineEvents }
     }
   }
 
@@ -1424,7 +1416,7 @@ export class ProfileAnalysisService {
     }
   }
 
-  private async saveRun(run: ProfileAnalysisRun): Promise<ProfileAnalysisRun> {
+  private async saveRun(run: ProfileAnalysisRun, expected?: ProfileAnalysisRun): Promise<ProfileAnalysisRun> {
     const existing = writesToPostgres()
       ? await ProfileAnalysisRepository.getRun(run.id)
       : null
@@ -1432,7 +1424,7 @@ export class ProfileAnalysisService {
     let saved = run
     if (writesToPostgres()) {
       saved = existing
-        ? await ProfileAnalysisRepository.updateRun(run.id, run)
+        ? await ProfileAnalysisRepository.updateRun(run.id, run, expected)
         : await ProfileAnalysisRepository.createRun(run)
     }
     if (writesToFirestore()) {
@@ -1646,7 +1638,8 @@ export class ProfileAnalysisService {
     question: string,
     interviewHistory: Array<{ role: 'user' | 'assistant'; content: string }>,
     evidenceSignals: ProfileEvidenceSignal[],
-    providerInfo: LLMProviderInfo
+    generate: StageGenerator,
+    stage: ProfileAnalysisStage
   ): Promise<string> {
     const emotionalState = agent.emotionalState
       ? `Dominant emotion: ${agent.emotionalState.dominantEmotion || 'none'}, level: ${agent.emotionalState.dominantEmotion ? agent.emotionalState.currentMood[agent.emotionalState.dominantEmotion] ?? 0 : 0}, status: ${agent.emotionalState.status}.`
@@ -1661,11 +1654,9 @@ export class ProfileAnalysisService {
       .map((signal) => `- ${signal.id} | ${signal.label} | ${signal.snippet}`)
       .join('\n')
 
-    const result = await generateText({
-      providerInfo,
+    const result = await generate(stage, {
       temperature: 0.45,
       maxTokens: 140,
-      timeoutMs: 20000,
       messages: [
         {
           role: 'system',
@@ -1676,7 +1667,7 @@ export class ProfileAnalysisService {
           content: `${historyBlock ? `Recent interview context:\n${historyBlock}\n\n` : ''}Evidence packet:\n${evidencePacket}\n\nQuestion: ${question}\n\nAnswer in 2-4 sentences. Use the evidence packet; do not invent unsupported details.`,
         },
       ],
-    })
+    }, false)
 
     return summarizeText(result.content, 420)
   }
@@ -1686,7 +1677,7 @@ export class ProfileAnalysisService {
     stage: ProfileAnalysisStage,
     evidenceSignals: ProfileEvidenceSignal[],
     turns: ProfileInterviewTurn[],
-    providerInfo: LLMProviderInfo
+    generate: StageGenerator
   ): Promise<ProfileStageFinding> {
     const evidenceBlock = evidenceSignals
       .slice(0, 12)
@@ -1697,20 +1688,20 @@ export class ProfileAnalysisService {
       .join('\n\n')
     const knownRefs = new Set(evidenceSignals.map((signal) => signal.id))
 
-    const prompt = `You are extracting structured psychological evidence from one interview stage.\nReturn strict JSON only.\n\nStage: ${stageTitle}\n\nEvidence:\n${evidenceBlock}\n\nTranscript:\n${transcriptBlock}\n\nReturn JSON with keys:\nsummary, evidenceRefs, claims, bigFiveSignals, mbtiHints, enneagramHints, communicationHints, contradictions, confidenceNotes.\nRules:\n- evidenceRefs must be an array of evidence ids used by the summary.\n- claims must be an array of objects with keys claim, evidenceRefs, categories.\n- categories must use only: summary, communicationStyle, motivationalProfile, strengths, challenges, triggers, growthEdges, bigFive, mbti, enneagram.\n- bigFiveSignals must be an object with optional arrays for openness, conscientiousness, extraversion, agreeableness, neuroticism.\n- Keep all arrays concise.\n- Do not include markdown or unsupported evidence ids.`
+    const prompt = `You are extracting structured psychological evidence from one interview stage.\nReturn strict JSON only.\n\nStage: ${stageTitle}\n\nEvidence:\n${evidenceBlock}\n\nTranscript:\n${transcriptBlock}\n\nReturn JSON with keys:\nsummary, evidenceRefs, claims, bigFiveSignals, mbtiHints, enneagramHints, communicationHints, contradictions, confidenceNotes.\nRules:\n- evidenceRefs must be an array of evidence ids used by the summary.\n- claims must be an array of objects with keys claim, evidenceRefs, categories.\n- categories must use only: summary, communicationStyle, motivationalProfile, strengths, challenges, triggers, growthEdges, bigFive, mbti, enneagram.\n- bigFiveSignals must be an object with optional arrays for openness, conscientiousness, extraversion, agreeableness, neuroticism.\n- Return two short claims. Use at most two refs per claim and one item per hint array.\n- Do not include markdown or unsupported evidence ids.`
 
-    const result = await generateText({
-      providerInfo,
+    const wire = evidencePrompt(prompt, evidenceSignals)
+    const result = await generate(stage, {
       temperature: 0.2,
-      maxTokens: 380,
-      timeoutMs: 25000,
+      maxTokens: 850,
       messages: [
         { role: 'system', content: 'Extract structured evidence conservatively. Return valid JSON only.' },
-        { role: 'user', content: prompt },
+        { role: 'user', content: wire.compact },
       ],
     })
 
-    const parsed = safeJsonParse<Record<string, unknown>>(result.content)
+    const parsed = safeJsonParse<Record<string, unknown>>(wire.restore(result.content))
+    if (!parsed || typeof parsed.summary !== 'string') throw new InvalidOutput()
     const fallbackRefs = turns.flatMap((turn) => turn.evidenceRefs || []).slice(0, 6)
     const fallbackClaims = buildFallbackStageClaims(stage, turns)
     const normalizedClaims = Array.isArray(parsed?.claims)
@@ -1748,8 +1739,7 @@ export class ProfileAnalysisService {
     agent: AgentRecord,
     evidenceSignals: ProfileEvidenceSignal[],
     stageFindings: ProfileStageFinding[],
-    interviewTurns: ProfileInterviewTurn[],
-    providerInfo: LLMProviderInfo,
+    generate: StageGenerator,
     libraryPromptBlock?: string
   ): Promise<{
     profile: PsychologicalProfile
@@ -1759,33 +1749,29 @@ export class ProfileAnalysisService {
     const knownRefs = new Set(evidenceSignals.map((signal) => signal.id))
     const evidenceDensity = this.computeEvidenceDensity(evidenceSignals, stageFindings)
     const compactStageFindings = buildCompactStageFindingsBlock(stageFindings)
-    const compactInterviewTurns = buildCompactInterviewBlock(interviewTurns, isLocalBaselineProvider(providerInfo) ? 5 : 8)
-    const compactEvidenceBlock = buildCompactEvidenceBlock(evidenceSignals, isLocalBaselineProvider(providerInfo) ? 10 : 12)
-    const prompt = `You are synthesizing a production-ready psychological profile for an inspectable AI agent.\nReturn strict JSON only.\n\nAgent name: ${agent.name}\nPersona: ${summarizeText(agent.persona, 280)}\nGoals: ${(agent.goals || []).slice(0, 4).join(' | ') || 'none'}\n\nEvidence density: ${evidenceDensity.level} (${evidenceDensity.totalSignals} signals, ${evidenceDensity.stageClaimCount} stage claims)\n\nUse this deterministic scaffold only as a shape fallback, not as your narrative source of truth:\n${JSON.stringify({
-      bigFive: scaffold.bigFive,
-      mbti: scaffold.mbti,
-      enneagram: scaffold.enneagram,
-      communicationStyle: scaffold.communicationStyle,
-      attachmentStyle: scaffold.attachmentStyle,
-      cognitiveStyle: scaffold.cognitiveStyle,
-      motivationalProfile: scaffold.motivationalProfile,
-    }, null, 2)}\n\nStage findings:\n${compactStageFindings}\n\nRecent interview transcript:\n${compactInterviewTurns}\n\nEvidence sample:\n${compactEvidenceBlock}\n\nReturn JSON with keys:\n- bigFive\n- mbti\n- enneagram\n- communicationStyle\n- attachmentStyle\n- cognitiveStyle\n- emotionalIntelligence\n- motivationalProfile\n- summary\n- strengths\n- challenges\n- triggers\n- growthEdges\n- confidence\n- rationales\n- claimEvidence\n\nclaimEvidence must contain:\n- summary: evidence ids\n- communicationStyle: evidence ids\n- motivationalProfile: evidence ids\n- bigFive: object of trait -> evidence ids\n- mbti: evidence ids\n- enneagram: evidence ids\n- strengths: array of { claim, evidenceRefs }\n- challenges: array of { claim, evidenceRefs }\n- triggers: array of { claim, evidenceRefs }\n- growthEdges: array of { claim, evidenceRefs }\n\nRules:\n- Every top-level claim group must cite evidence ids that exist in the evidence sample or stage findings.\n- Keep the language evidence-led and specific. Avoid generic descriptor stacks.\n- strengths, challenges, triggers, and growthEdges must each have 2-4 items.\n- strengths, challenges, triggers, and growthEdges must be short third-person claim summaries, not copied first-person interview answers.\n- rationales must include bigFive, mbti, enneagram, communicationStyle, stressPattern, motivationAndGrowth.\n- Confidence must be 0-1.\n- IMPORTANT: If evidence density is low or thin, do NOT make strong typology claims. Use tentative language like "leans toward" or "provisional" for MBTI and Enneagram. Only present them as firm when evidence coverage is strong.\n- Do NOT assert a specific MBTI type or Enneagram type with high confidence unless 3+ distinct evidence signals support it.\n- Summaries should describe observable patterns, not typology category membership.`
+    const required = new Set(stageFindings.flatMap(f => [
+      ...(f.evidenceRefs ?? []), ...(f.claims ?? []).flatMap(c => c.evidenceRefs),
+    ]))
+    const evidence = evidenceSignals.filter((signal, i) => i < 10 || required.has(signal.id))
+    const compactEvidenceBlock = buildCompactEvidenceBlock(evidence, evidence.length)
+    const prompt = `You are synthesizing a production-ready psychological profile for an inspectable AI agent.\nReturn strict JSON only.\n\nAgent name: ${agent.name}\nPersona: ${summarizeText(agent.persona, 280)}\nGoals: ${(agent.goals || []).slice(0, 4).join(' | ') || 'none'}\n\nEvidence density: ${evidenceDensity.level} (${evidenceDensity.totalSignals} signals, ${evidenceDensity.stageClaimCount} stage claims)\n\nStage findings (condensed interview):\n${compactStageFindings}\n\nEvidence sample:\n${compactEvidenceBlock}\n\nReturn JSON with keys:\n- bigFive\n- mbti\n- enneagram\n- communicationStyle\n- attachmentStyle\n- cognitiveStyle\n- emotionalIntelligence\n- motivationalProfile\n- summary\n- strengths\n- challenges\n- triggers\n- growthEdges\n- confidence\n- rationales\n- claimEvidence\n\nclaimEvidence must contain:\n- summary: evidence ids\n- communicationStyle: evidence ids\n- motivationalProfile: evidence ids\n- bigFive: object of trait -> evidence ids\n- mbti: evidence ids\n- enneagram: evidence ids\n- strengths: array of { claim, evidenceRefs }\n- challenges: array of { claim, evidenceRefs }\n- triggers: array of { claim, evidenceRefs }\n- growthEdges: array of { claim, evidenceRefs }\n\nRules:\n- Use at most two evidence IDs per claim. Every top-level claim group must cite evidence ids that exist in the evidence sample or stage findings.\n- Keep the language evidence-led and specific. Avoid generic descriptor stacks.\n- strengths, challenges, triggers, and growthEdges must each have 2-4 items.\n- strengths, challenges, triggers, and growthEdges must be short third-person claim summaries, not copied first-person interview answers.\n- rationales must be an object containing short string values for bigFive, mbti, enneagram, communicationStyle, stressPattern, motivationAndGrowth.\n- Confidence must be 0-1.\n- IMPORTANT: If evidence density is low or thin, do NOT make strong typology claims. Use tentative language like "leans toward" or "provisional" for MBTI and Enneagram. Only present them as firm when evidence coverage is strong.\n- Do NOT assert a specific MBTI type or Enneagram type with high confidence unless 3+ distinct evidence signals support it.\n- Summaries should describe observable patterns, not typology category membership.`
     const promptWithLibraryContext = libraryPromptBlock
       ? `${prompt}\n\n${libraryPromptBlock}`
       : prompt
 
-    const result = await generateText({
-      providerInfo,
+    const wire = evidencePrompt(promptWithLibraryContext, evidenceSignals)
+    const result = await generate('synthesis', {
       temperature: 0.3,
-      maxTokens: isLocalBaselineProvider(providerInfo) ? 900 : 1200,
-      timeoutMs: isLocalBaselineProvider(providerInfo) ? 45000 : 35000,
+      maxTokens: 2200,
       messages: [
         { role: 'system', content: 'You create inspectable structured profiles. Return valid JSON only.' },
-        { role: 'user', content: promptWithLibraryContext },
+        { role: 'user', content: wire.compact },
       ],
     })
 
-    const parsed = safeJsonParse<Record<string, unknown>>(result.content)
+    const parsed = safeJsonParse<Record<string, unknown>>(wire.restore(result.content))
+    if (typeof parsed?.summary !== 'string' || !parsed.summary.trim() || !parsed.claimEvidence ||
+        typeof parsed.claimEvidence !== 'object' || !Object.keys(parsed.claimEvidence).length) throw new InvalidOutput()
     const derivedBigFive = deriveBigFive(agent, scaffold.bigFive, stageFindings)
     const llmBigFive = parsed && typeof parsed === 'object' && parsed.bigFive && typeof parsed.bigFive === 'object'
       ? {
@@ -1950,76 +1936,74 @@ export class ProfileAnalysisService {
     profile: PsychologicalProfile,
     evidenceSignals: ProfileEvidenceSignal[],
     stageFindings: ProfileStageFinding[],
-    providerInfo: LLMProviderInfo
+    generate: StageGenerator
   ): Promise<ProfileQualityEvaluation> {
     const evidenceCoverage = computeEvidenceCoverage(profile)
-    const prompt = `Evaluate this psychological profile for an inspectable AI agent. Return strict JSON only.\n\nAgent: ${agent.name}\nProfile:\n${JSON.stringify(profile, null, 2)}\n\nStage findings:\n${buildCompactStageFindingsBlock(stageFindings)}\n\nEvidence sample:\n${buildCompactEvidenceBlock(evidenceSignals, 10)}\n\nEvidence coverage summary:\n${JSON.stringify(evidenceCoverage, null, 2)}\n\nReturn JSON with keys: overallScore, pass, dimensions, strengths, weaknesses, repairInstructions, evaluatorSummary, hardFailureFlags.\nDimensions must include evidenceGrounding, consistency, distinctiveness, communicationUsefulness, rationaleCompleteness, each with score and rationale.\nSet pass true only if overallScore >= ${PROFILE_OVERALL_SCORE_MINIMUM}, every dimension >= ${PROFILE_DIMENSION_FLOOR}, evidence coverage >= ${PROFILE_EVIDENCE_COVERAGE_MINIMUM} percent, and there are no hard failure flags.`
+    const prompt = `Evaluate this psychological profile for an inspectable AI agent. Return strict JSON only.\n\nAgent: ${agent.name}\nProfile:\n${JSON.stringify(profile)}\n\nStage findings:\n${buildCompactStageFindingsBlock(stageFindings)}\n\nEvidence sample:\n${buildCompactEvidenceBlock(evidenceSignals, 10)}\n\nEvidence coverage summary:\n${JSON.stringify(evidenceCoverage)}\n\nReturn JSON with keys: overallScore, pass, dimensions, strengths, weaknesses, repairInstructions, evaluatorSummary, hardFailureFlags.\nDimensions must include evidenceGrounding, consistency, distinctiveness, communicationUsefulness, rationaleCompleteness, each with a numeric score out of 100 and one short rationale. Limit each feedback array to two short strings.\nSet pass true only if overallScore >= ${PROFILE_OVERALL_SCORE_MINIMUM}, every dimension >= ${PROFILE_DIMENSION_FLOOR}, evidence coverage >= ${PROFILE_EVIDENCE_COVERAGE_MINIMUM} percent, and there are no hard failure flags.`
 
-    try {
-    const result = await generateText({
-      providerInfo,
+    const wire = evidencePrompt(prompt, evidenceSignals)
+    const result = await generate('evaluation', {
       temperature: 0.15,
-      maxTokens: 480,
-      timeoutMs: 22000,
-        messages: [
-          { role: 'system', content: 'You are a strict evaluator. Return valid JSON only.' },
-          { role: 'user', content: prompt },
-        ],
-      })
+      maxTokens: 1000,
+      messages: [
+        { role: 'system', content: 'You are a strict evaluator. Return valid JSON only.' },
+        { role: 'user', content: wire.compact },
+      ],
+    })
 
-      const parsed = safeJsonParse<Record<string, unknown>>(result.content)
-      if (!parsed || typeof parsed.dimensions !== 'object' || !parsed.dimensions) {
-        return defaultQualityEvaluation()
-      }
-
-      const dimensions = parsed.dimensions as Record<string, Record<string, unknown>>
-      const normalized: ProfileQualityEvaluation = {
-        overallScore: typeof parsed.overallScore === 'number' ? parsed.overallScore : 74,
-        pass: Boolean(parsed.pass),
-        dimensions: {
-          evidenceGrounding: {
-            score: typeof dimensions.evidenceGrounding?.score === 'number' ? dimensions.evidenceGrounding.score : 74,
-            rationale: typeof dimensions.evidenceGrounding?.rationale === 'string' ? dimensions.evidenceGrounding.rationale : 'No rationale provided.',
-          },
-          consistency: {
-            score: typeof dimensions.consistency?.score === 'number' ? dimensions.consistency.score : 74,
-            rationale: typeof dimensions.consistency?.rationale === 'string' ? dimensions.consistency.rationale : 'No rationale provided.',
-          },
-          distinctiveness: {
-            score: typeof dimensions.distinctiveness?.score === 'number' ? dimensions.distinctiveness.score : 72,
-            rationale: typeof dimensions.distinctiveness?.rationale === 'string' ? dimensions.distinctiveness.rationale : 'No rationale provided.',
-          },
-          communicationUsefulness: {
-            score: typeof dimensions.communicationUsefulness?.score === 'number' ? dimensions.communicationUsefulness.score : 72,
-            rationale: typeof dimensions.communicationUsefulness?.rationale === 'string' ? dimensions.communicationUsefulness.rationale : 'No rationale provided.',
-          },
-          rationaleCompleteness: {
-            score: typeof dimensions.rationaleCompleteness?.score === 'number' ? dimensions.rationaleCompleteness.score : 74,
-            rationale: typeof dimensions.rationaleCompleteness?.rationale === 'string' ? dimensions.rationaleCompleteness.rationale : 'No rationale provided.',
-          },
-        },
-        strengths: ensureArray(parsed.strengths),
-        weaknesses: ensureArray(parsed.weaknesses),
-        repairInstructions: ensureArray(parsed.repairInstructions),
-        evaluatorSummary: typeof parsed.evaluatorSummary === 'string' ? parsed.evaluatorSummary : 'No evaluator summary provided.',
-        hardFailureFlags: ensureArray(parsed.hardFailureFlags),
-      }
-
-      normalized.pass = (
-        normalized.overallScore >= PROFILE_OVERALL_SCORE_MINIMUM &&
-        normalized.dimensions.evidenceGrounding.score >= QUALITY_THRESHOLDS.evidenceGrounding &&
-        normalized.dimensions.consistency.score >= QUALITY_THRESHOLDS.consistency &&
-        normalized.dimensions.distinctiveness.score >= QUALITY_THRESHOLDS.distinctiveness &&
-        normalized.dimensions.communicationUsefulness.score >= QUALITY_THRESHOLDS.communicationUsefulness &&
-        normalized.dimensions.rationaleCompleteness.score >= QUALITY_THRESHOLDS.rationaleCompleteness &&
-        evidenceCoverage.pass &&
-        (normalized.hardFailureFlags?.length || 0) === 0
-      )
-
-      return normalized
-    } catch (error) {
-      return defaultQualityEvaluation(error instanceof Error ? error.message : undefined)
+    const parsed = safeJsonParse<Record<string, unknown>>(wire.restore(result.content))
+    if (typeof parsed?.pass !== 'boolean' || !Number.isFinite(parsed.overallScore) || typeof parsed.dimensions !== 'object' || !parsed.dimensions) {
+      throw new InvalidOutput()
     }
+
+    const dimensions = parsed.dimensions as Record<string, Record<string, unknown>>
+    if (Object.keys(QUALITY_THRESHOLDS).some(key => !Number.isFinite(dimensions[key]?.score))) {
+      throw new InvalidOutput()
+    }
+    const normalized: ProfileQualityEvaluation = {
+      overallScore: typeof parsed.overallScore === 'number' ? parsed.overallScore : 74,
+      pass: Boolean(parsed.pass),
+      dimensions: {
+        evidenceGrounding: {
+          score: typeof dimensions.evidenceGrounding?.score === 'number' ? dimensions.evidenceGrounding.score : 74,
+          rationale: typeof dimensions.evidenceGrounding?.rationale === 'string' ? dimensions.evidenceGrounding.rationale : 'No rationale provided.',
+        },
+        consistency: {
+          score: typeof dimensions.consistency?.score === 'number' ? dimensions.consistency.score : 74,
+          rationale: typeof dimensions.consistency?.rationale === 'string' ? dimensions.consistency.rationale : 'No rationale provided.',
+        },
+        distinctiveness: {
+          score: typeof dimensions.distinctiveness?.score === 'number' ? dimensions.distinctiveness.score : 72,
+          rationale: typeof dimensions.distinctiveness?.rationale === 'string' ? dimensions.distinctiveness.rationale : 'No rationale provided.',
+        },
+        communicationUsefulness: {
+          score: typeof dimensions.communicationUsefulness?.score === 'number' ? dimensions.communicationUsefulness.score : 72,
+          rationale: typeof dimensions.communicationUsefulness?.rationale === 'string' ? dimensions.communicationUsefulness.rationale : 'No rationale provided.',
+        },
+        rationaleCompleteness: {
+          score: typeof dimensions.rationaleCompleteness?.score === 'number' ? dimensions.rationaleCompleteness.score : 74,
+          rationale: typeof dimensions.rationaleCompleteness?.rationale === 'string' ? dimensions.rationaleCompleteness.rationale : 'No rationale provided.',
+        },
+      },
+      strengths: ensureArray(parsed.strengths),
+      weaknesses: ensureArray(parsed.weaknesses),
+      repairInstructions: ensureArray(parsed.repairInstructions),
+      evaluatorSummary: typeof parsed.evaluatorSummary === 'string' ? parsed.evaluatorSummary : 'No evaluator summary provided.',
+      hardFailureFlags: ensureArray(parsed.hardFailureFlags),
+    }
+
+    normalized.pass = (
+      normalized.pass && normalized.overallScore >= PROFILE_OVERALL_SCORE_MINIMUM &&
+      normalized.dimensions.evidenceGrounding.score >= QUALITY_THRESHOLDS.evidenceGrounding &&
+      normalized.dimensions.consistency.score >= QUALITY_THRESHOLDS.consistency &&
+      normalized.dimensions.distinctiveness.score >= QUALITY_THRESHOLDS.distinctiveness &&
+      normalized.dimensions.communicationUsefulness.score >= QUALITY_THRESHOLDS.communicationUsefulness &&
+      normalized.dimensions.rationaleCompleteness.score >= QUALITY_THRESHOLDS.rationaleCompleteness &&
+      evidenceCoverage.pass &&
+      (normalized.hardFailureFlags?.length || 0) === 0
+    )
+
+    return normalized
   }
 
   private async repairProfile(
@@ -2028,25 +2012,25 @@ export class ProfileAnalysisService {
     evaluation: ProfileQualityEvaluation,
     stageFindings: ProfileStageFinding[],
     evidenceSignals: ProfileEvidenceSignal[],
-    providerInfo: LLMProviderInfo
+    generate: StageGenerator
   ): Promise<{
     profile: PsychologicalProfile
     rawModelOutput: OutputQualityRawModelOutput
   }> {
-    const prompt = `Repair this psychological profile once. Return strict JSON only.\n\nAgent: ${agent.name}\nCurrent profile:\n${JSON.stringify(profile, null, 2)}\n\nEvaluation:\n${JSON.stringify(evaluation, null, 2)}\n\nStage findings:\n${buildCompactStageFindingsBlock(stageFindings)}\n\nEvidence sample:\n${buildCompactEvidenceBlock(evidenceSignals, 10)}\n\nKeep the same schema. Improve evidence coverage, distinctiveness, and rationale clarity without becoming verbose. Do not remove claimEvidence. Convert any copied first-person interview excerpts in strengths, challenges, triggers, or growthEdges into concise third-person claim summaries. Avoid duplicate provisional wording in the summary.`
+    const prompt = `Repair this psychological profile once. Return strict JSON only.\n\nAgent: ${agent.name}\nCurrent profile:\n${JSON.stringify(profile)}\n\nEvaluation:\n${JSON.stringify(evaluation)}\n\nStage findings:\n${buildCompactStageFindingsBlock(stageFindings)}\n\nEvidence sample:\n${buildCompactEvidenceBlock(evidenceSignals, 10)}\n\nKeep the same schema. Improve evidence coverage, distinctiveness, and rationale clarity without becoming verbose. Do not remove claimEvidence. Convert any copied first-person interview excerpts in strengths, challenges, triggers, or growthEdges into concise third-person claim summaries. Avoid duplicate provisional wording in the summary.`
 
-    const result = await generateText({
-      providerInfo,
+    const wire = evidencePrompt(prompt, evidenceSignals)
+    const result = await generate('repair', {
       temperature: 0.25,
-      maxTokens: 560,
-      timeoutMs: 22000,
+      maxTokens: 2400,
       messages: [
         { role: 'system', content: 'Repair the profile. Return valid JSON only.' },
-        { role: 'user', content: prompt },
+        { role: 'user', content: wire.compact },
       ],
     })
 
-    const parsed = safeJsonParse<PsychologicalProfile>(result.content)
+    const parsed = safeJsonParse<PsychologicalProfile>(wire.restore(result.content))
+    if (typeof parsed?.summary !== 'string' || !parsed.summary.trim() || !parsed.claimEvidence) throw new InvalidOutput()
     return {
       profile: parsed ? normalizePsychologicalProfile(
         polishProfileClaimGroups({

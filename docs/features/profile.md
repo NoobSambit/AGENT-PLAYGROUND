@@ -450,3 +450,7 @@ It is doing the right smaller job:
 - keep trait state
 - record trait evidence
 - expose deep profile separately
+
+## Attempt recovery
+
+The server estimates the entire message list, including JSON instructions and role overhead, reserves the maximum answer and leaves 128 tokens of margin. Requests that exceed the window fail before dispatch. Provider timeouts and malformed structured replies terminate the attempt at its recorded stage. See the [API fields](../api/README.md#attempt-fields). Only a ready session may be saved. A failed retry leaves saved dreams, impressions and counters unchanged.

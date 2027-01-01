@@ -1,3 +1,4 @@
+import { profileGuidance, dreamGuidance } from './promptGuidance'
 import { desc, eq } from 'drizzle-orm'
 import { buildMessageRenderData } from '@/lib/chat/rendering'
 import { getDb } from '@/lib/db/client'
@@ -6,6 +7,7 @@ import { memories } from '@/lib/db/schema'
 import { isUsableChatMessage, withoutRejectedChatSources } from '@/lib/services/chatHistory'
 import { MessageRepository } from '@/lib/repositories/messageRepository'
 import type { LLMProviderInfo } from '@/lib/llmConfig'
+import { contextSize, generationTimeout } from '@/lib/llm/attempt'
 import { generateText } from '@/lib/llm/provider'
 import { resolveProviderInfoModel } from '@/lib/llm/runtime'
 import { CreativeStudioRepository } from '@/lib/repositories/creativeStudioRepository'
@@ -50,6 +52,7 @@ import type {
   EmotionType,
   MemoryRecord,
   MessageRecord,
+  PromptGuidance,
 } from '@/types/database'
 import type {
   OutputArtifactRole,
@@ -530,13 +533,8 @@ class CreativityService {
       minConfidence: 0.6,
       category: 'creative_style',
     })
-    const sourceRefs = normalizeSourceRefs(contextPacket.selectedSignals.map((signal) => ({
-      id: signal.id,
-      sourceType: signal.sourceType,
-      label: signal.label,
-      reason: signal.reason,
-      linkedEntityId: signal.linkedEntityId,
-    })))
+    const draftSources = creativeSources(contextPacket, contextPacket.selectedSignals)
+    const { sourceRefs } = draftSources
     const generatingSession: CreativeSession = {
       ...existing,
       status: 'generating',
@@ -567,13 +565,17 @@ class CreativityService {
       createdAt: new Date().toISOString(),
     })
 
+    const impression = contextPacket.directives?.find(block => block.kind === 'impression')
+    const dreamCue = impression
+      ? `\n\nWhen compatible with the brief, use the physical object named in this saved Dream as a recurring image. Name it in the content and show the action it enables. Preserve the brief's constraints and omit source IDs from the prose.\n${impression.text}`
+      : ''
     const draftResponse = await generateText({
       providerInfo,
       temperature: 0.95,
-      maxTokens: 2200,
+      ...creativeBudget(providerInfo, 2200),
       messages: [
         { role: 'system', content: this.buildGeneratorSystemPrompt(agent, existing.normalizedBrief, contextPacket) },
-        { role: 'user', content: this.buildDraftPrompt(existing.normalizedBrief, contextPacket, libraryContext.promptBlock) },
+        { role: 'user', content: this.buildDraftPrompt(existing.normalizedBrief, contextPacket, libraryContext.promptBlock) + dreamCue },
       ],
     })
     libraryContext = await recordLibraryConsumerUsage({
@@ -598,7 +600,7 @@ class CreativityService {
       version: 1,
       status: 'draft',
       artifactRole: 'draft',
-      sourceRefs,
+      ...draftSources,
     })
     let finalArtifact = await CreativeStudioRepository.saveArtifact(draftResult.artifact)
     await CreativeStudioRepository.savePipelineEvent({
@@ -651,15 +653,16 @@ class CreativityService {
     })
 
     if (!draftResult.validation.pass || !evaluation.pass) {
+      const revisionSignals = contextPacket.selectedSignals.slice(0, 6)
       const revisionResponse = await generateText({
         providerInfo,
         temperature: 0.85,
-        maxTokens: 2200,
+        ...creativeBudget(providerInfo, 2200),
         messages: [
           { role: 'system', content: this.buildGeneratorSystemPrompt(agent, existing.normalizedBrief, contextPacket) },
           {
             role: 'user',
-            content: this.buildRevisionPrompt(existing.normalizedBrief, contextPacket, finalArtifact, evaluation, libraryContext.promptBlock),
+            content: this.buildRevisionPrompt(existing.normalizedBrief, revisionSignals, finalArtifact, evaluation, libraryContext.promptBlock) + dreamCue,
           },
         ],
       })
@@ -676,7 +679,7 @@ class CreativityService {
         status: 'revised',
         artifactRole: 'repair',
         sourceArtifactId: finalArtifact.id,
-        sourceRefs,
+        ...creativeSources(contextPacket, revisionSignals),
       })
       const repairedArtifact = await CreativeStudioRepository.saveArtifact(repairedResult.artifact)
       evaluation = repairedResult.validation.pass
@@ -1132,14 +1135,17 @@ class CreativityService {
     }
 
     if (agent.psychologicalProfile) {
+      const profile = agent.psychologicalProfile
+      const guidance = profileGuidance(profile, summarizeText(
+        `${profile.summary} Strengths: ${profile.strengths.slice(0, 2).join(', ')}.`, 220
+      ))
       signals.push({
-        id: 'psychological-profile',
+        id: `psychological-profile-${profile.sourceRunId || profile.runId || profile.id || 'unknown'}`,
         sourceType: 'psychological_profile',
         label: 'Psychological profile',
-        snippet: summarizeText(
-          `${agent.psychologicalProfile.summary} Strengths: ${agent.psychologicalProfile.strengths.slice(0, 2).join(', ')}.`,
-          220
-        ),
+        linkedEntityId: profile.sourceRunId || profile.runId,
+        guidance,
+        snippet: guidance.text,
         reason: 'Adds enduring creative biases and internal tension.',
         weight: 0.9,
       })
@@ -1193,11 +1199,13 @@ class CreativityService {
     }
 
     for (const [index, dream] of recentDreams.entries()) {
+      const snippet = `[Historical Dream ${dream.id}] ${summarizeText(`${dream.summary} Themes: ${dream.themes.join(', ')}`, 180)}`
       signals.push({
+        guidance: { kind: 'history', sourceDreamId: dream.id, text: snippet },
         id: `dream-${dream.id}`,
         sourceType: 'dream',
         label: `Dream image ${index + 1}`,
-        snippet: summarizeText(`${dream.summary} Themes: ${dream.themes.join(', ')}`, 180),
+        snippet,
         reason: 'Dream fragments can enrich imagery and symbolism.',
         weight: 0.62 - index * 0.04,
         linkedEntityId: dream.id,
@@ -1205,11 +1213,14 @@ class CreativityService {
     }
 
     if (activeDreamImpression) {
+      const guidance = dreamGuidance(activeDreamImpression,
+        summarizeText(`${activeDreamImpression.behaviorTilt}: ${activeDreamImpression.summary}`, 180))
       signals.push({
+        guidance,
         id: `dream-impression-${activeDreamImpression.sourceDreamId}`,
         sourceType: 'dream',
         label: 'Active dream residue',
-        snippet: summarizeText(`${activeDreamImpression.behaviorTilt}: ${activeDreamImpression.summary}`, 180),
+        snippet: guidance.text,
         reason: 'A saved dream can softly bias emphasis or imagery without taking over.',
         weight: 0.57,
         linkedEntityId: activeDreamImpression.sourceDreamId,
@@ -1232,15 +1243,22 @@ class CreativityService {
       .sort((left, right) => right.weight - left.weight)
       .slice(0, 10)
 
+    const profile = agent.psychologicalProfile
+    const psychologicalDirectives = this.buildPsychologicalDirectives(agent)
+    const dreamDirectives = activeDreamImpression ? [
+      `Active dream tilt: ${activeDreamImpression.behaviorTilt}.`,
+      `Residual guidance: ${activeDreamImpression.guidance}`,
+    ] : []
+    const directives: PromptGuidance[] = []
+    if (activeDreamImpression) directives.push(dreamGuidance(activeDreamImpression, dreamDirectives.join(' ')))
+    if (profile) directives.push(profileGuidance(profile, psychologicalDirectives.join(' | ')))
     return {
       dominantEmotion,
       emotionalSummary: this.describeEmotionalContext(agent),
       voiceDirectives: this.buildVoiceDirectives(agent, brief),
-      psychologicalDirectives: this.buildPsychologicalDirectives(agent),
-      dreamDirectives: activeDreamImpression ? [
-        `Active dream tilt: ${activeDreamImpression.behaviorTilt}.`,
-        `Residual guidance: ${activeDreamImpression.guidance}`,
-      ] : [],
+      psychologicalDirectives,
+      dreamDirectives,
+      directives,
       continuityMotifs: library.slice(0, 3).map((item) => item.artifact.title),
       selectedSignals,
     }
@@ -1257,9 +1275,10 @@ class CreativityService {
       'You are writing a creative piece, not answering like a generic assistant.',
       `Format: ${brief.format}. Tone: ${brief.tone}. Audience: ${brief.audience}.`,
       `Emotional summary: ${contextPacket.emotionalSummary}`,
-      ...(contextPacket.dreamDirectives?.length ? [`Dream residue: ${contextPacket.dreamDirectives.join(' ')}`] : []),
+      ...(contextPacket.directives || []).map(block =>
+        `${block.kind === 'profile' ? 'Psychological directives' : 'Dream residue'}: ${block.text}`),
       `Voice directives: ${contextPacket.voiceDirectives.join(' | ')}`,
-      `Psychological directives: ${contextPacket.psychologicalDirectives.join(' | ') || 'Maintain internal coherence and curiosity.'}`,
+      ...(!contextPacket.psychologicalDirectives.length ? ['Maintain internal coherence and curiosity.'] : []),
       `Prompt version: ${CREATIVE_PROMPT_VERSION}`,
       'Valid example: {"title":"The Glass Elevator Remembers","summary":"A tense ascent turns into a confession about ambition and fear.","content":"The elevator kept its own weather...","themes":["ambition","pressure"],"inspiration":"Drawn from recent product urgency and lingering dream imagery."}',
       'Invalid example: ```json {"title":"Title: Launch","summary":"{\\"summary\\":\\"...\\"}","content":"**Content:** wrapper text"} ```',
@@ -1289,7 +1308,7 @@ class CreativityService {
 
   private buildRevisionPrompt(
     brief: CreativeBrief,
-    contextPacket: CreativeContextPacket,
+    revisionSignals: CreativeContextSignal[],
     artifact: CreativeArtifact,
     evaluation: CreativeRubricEvaluation,
     libraryPromptBlock?: string
@@ -1299,7 +1318,7 @@ class CreativityService {
       `Original brief: ${brief.intent}`,
       `Repair instructions: ${evaluation.repairInstructions.join(' | ')}`,
       `Weaknesses: ${evaluation.weaknesses.join(' | ')}`,
-      `Context signals to preserve:\n${contextPacket.selectedSignals.slice(0, 6).map((signal) => `- ${signal.label}: ${signal.snippet}`).join('\n')}`,
+      `Context signals to preserve:\n${revisionSignals.map((signal) => `- ${signal.label}: ${signal.snippet}`).join('\n')}`,
       libraryPromptBlock,
       `Current draft title: ${artifact.title}`,
       `Current draft content:\n${artifact.content}`,
@@ -1322,6 +1341,7 @@ class CreativityService {
     status: CreativeArtifact['status']
     artifactRole: OutputArtifactRole
     sourceRefs: OutputQualitySourceRef[]
+    promptGuidance: PromptGuidance[]
     sourceArtifactId?: string
   }): CreativeArtifactBuildResult {
     const now = new Date().toISOString()
@@ -1346,6 +1366,7 @@ class CreativityService {
         promptVersion: CREATIVE_PROMPT_VERSION,
         repairCount: params.version > 1 ? 1 : 0,
       }),
+      promptGuidance: params.promptGuidance,
       id: generateId('creative_artifact'),
       agentId: params.agentId,
       sessionId: params.sessionId,
@@ -1404,7 +1425,7 @@ class CreativityService {
       const response = await generateText({
         providerInfo,
         temperature: 0.2,
-        maxTokens: 1200,
+        ...creativeBudget(providerInfo, 1200),
         messages: [
           {
             role: 'system',
@@ -1657,6 +1678,7 @@ class CreativityService {
 
     return {
       ...params.sourceArtifact,
+      ...syncTrackedQualityState(params.sourceArtifact, { evaluationPass: params.evaluation.pass }),
       id: generateId('creative_artifact'),
       status: params.status,
       artifactRole: params.artifactRole,
@@ -1675,13 +1697,6 @@ class CreativityService {
       publishedAt: params.publishedAt,
       createdAt: now,
       updatedAt: now,
-      ...syncTrackedQualityState({
-        ...params.sourceArtifact,
-        evaluation: params.evaluation,
-        repairCount: params.sourceArtifact.repairCount ?? 0,
-      }, {
-        evaluationPass: params.evaluation.pass,
-      }),
     }
   }
 
@@ -1811,3 +1826,27 @@ class CreativityService {
 
 export const creativityService = new CreativityService()
 export type { BootstrapPayload, CreativeSessionDetail }
+
+function creativeSources(packet: CreativeContextPacket, signals: CreativeContextSignal[]) {
+  const directives = packet.directives || []
+  const promptGuidance = [...directives, ...signals.flatMap(signal => signal.guidance ? [signal.guidance] : [])]
+  const sourceRefs = normalizeSourceRefs([
+    ...signals,
+    ...directives.map(block => block.kind === 'profile' ? {
+      id: `profile-directives-${block.runId || block.profileId || 'unknown'}`,
+      sourceType: 'psychological_profile', label: 'Profile directives',
+      reason: 'Supplied in the system prompt.', linkedEntityId: block.runId,
+    } : {
+      id: `dream-directives-${block.sourceDreamId}`,
+      sourceType: 'dream', label: 'Active dream directives',
+      reason: 'Supplied in the system prompt.', linkedEntityId: block.sourceDreamId,
+    }),
+  ])
+  return { promptGuidance, sourceRefs }
+}
+
+function creativeBudget(provider: LLMProviderInfo, maxTokens: number) {
+  return provider.provider === 'ollama'
+    ? { maxTokens, context: contextSize(provider), timeoutMs: generationTimeout(maxTokens) }
+    : { maxTokens }
+}

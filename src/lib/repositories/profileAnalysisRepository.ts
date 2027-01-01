@@ -1,11 +1,11 @@
-import { desc, eq } from 'drizzle-orm'
+import { sql, and, desc, eq } from 'drizzle-orm'
 import { getDb } from '@/lib/db/client'
 import {
   profileAnalysisRuns,
   profileInterviewTurns,
   profilePipelineEvents,
 } from '@/lib/db/schema'
-import { asIsoString } from '@/lib/db/utils'
+import { asIsoString, AttemptConflict } from '@/lib/db/utils'
 import type {
   ProfileAnalysisRun,
   ProfileInterviewTurn,
@@ -66,7 +66,7 @@ export class ProfileAnalysisRepository {
     return mapRunRow(row)
   }
 
-  static async updateRun(id: string, record: ProfileAnalysisRun): Promise<ProfileAnalysisRun> {
+  static async updateRun(id: string, record: ProfileAnalysisRun, expected?: ProfileAnalysisRun): Promise<ProfileAnalysisRun> {
     const [row] = await getDb().update(profileAnalysisRuns).set({
       status: record.status,
       qualityStatus: record.qualityStatus ?? 'legacy_unvalidated',
@@ -81,7 +81,13 @@ export class ProfileAnalysisRepository {
       completedAt: record.completedAt ? asIsoString(record.completedAt) : null,
       updatedAt: asIsoString(record.updatedAt),
       payload: record,
-    }).where(eq(profileAnalysisRuns.id, id)).returning()
+    }).where(and(
+      eq(profileAnalysisRuns.id, id),
+      eq(profileAnalysisRuns.status, expected?.status ?? (record.payload?.libraryCandidateStatus ? record.status : 'running')),
+      sql`coalesce(${profileAnalysisRuns.payload} #>> '{attempt,id}', '') = ${(expected ?? record).attempt?.id ?? ''}`,
+      expected ? sql`date_trunc('milliseconds', ${profileAnalysisRuns.updatedAt}) = ${expected.updatedAt}::timestamptz` : undefined,
+    )).returning()
+    if (!row) throw new AttemptConflict()
 
     return mapRunRow(row)
   }

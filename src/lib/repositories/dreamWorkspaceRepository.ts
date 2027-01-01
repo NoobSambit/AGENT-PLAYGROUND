@@ -1,7 +1,7 @@
-import { and, count, desc, eq, gte } from 'drizzle-orm'
+import { sql, and, count, desc, eq, gte } from 'drizzle-orm'
 import { getDb } from '@/lib/db/client'
 import { dreamPipelineEvents, dreams, dreamSessions } from '@/lib/db/schema'
-import { andAll, asIsoString } from '@/lib/db/utils'
+import { andAll, asIsoString, AttemptConflict } from '@/lib/db/utils'
 import type {
   Dream,
   DreamPipelineEvent,
@@ -69,7 +69,7 @@ export class DreamWorkspaceRepository {
     return mapSessionRow(row)
   }
 
-  static async updateSession(id: string, record: DreamSession): Promise<DreamSession> {
+  static async updateSession(id: string, record: DreamSession, expected?: DreamSession): Promise<DreamSession> {
     const [row] = await getDb().update(dreamSessions).set({
       status: record.status,
       qualityStatus: record.qualityStatus ?? 'legacy_unvalidated',
@@ -87,7 +87,13 @@ export class DreamWorkspaceRepository {
       updatedAt: asIsoString(record.updatedAt),
       savedAt: record.savedAt ? asIsoString(record.savedAt) : null,
       payload: record,
-    }).where(eq(dreamSessions.id, id)).returning()
+    }).where(and(
+      eq(dreamSessions.id, id),
+      eq(dreamSessions.status, expected?.status ?? (record.status === 'saved' ? 'ready' : 'generating')),
+      sql`coalesce(${dreamSessions.payload} #>> '{attempt,id}', '') = ${(expected ?? record).attempt?.id ?? ''}`,
+      expected ? sql`date_trunc('milliseconds', ${dreamSessions.updatedAt}) = ${expected.updatedAt}::timestamptz` : undefined,
+    )).returning()
+    if (!row) throw new AttemptConflict()
 
     return mapSessionRow(row)
   }

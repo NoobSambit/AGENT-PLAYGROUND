@@ -38,9 +38,9 @@ export async function POST(
     const payload = await profileAnalysisService.getBootstrap(agentId)
 
     return NextResponse.json({
-      success: true,
+      success: detail.run.status === 'ready',
       execution: getLLMExecution(providerInfo),
-      profile: detail.run.latestProfile || payload.profile,
+      profile: payload.profile,
       run: detail.run,
       bootstrap: payload,
     })

@@ -1,3 +1,4 @@
+import { AttemptConflict } from '@/lib/db/utils'
 import { NextRequest, NextResponse } from 'next/server'
 import { DreamSaveBlockedError, dreamService } from '@/lib/services/dreamService'
 
@@ -10,6 +11,9 @@ export async function POST(
     const detail = await dreamService.saveSessionDream(agentId, sessionId)
     return NextResponse.json(detail)
   } catch (error) {
+    if (error instanceof AttemptConflict) {
+      return NextResponse.json({ error: 'Session changed. Refresh before saving.', code: 'attempt_conflict' }, { status: 409 })
+    }
     if (error instanceof DreamSaveBlockedError) {
       return NextResponse.json(
         {

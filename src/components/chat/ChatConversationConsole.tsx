@@ -19,6 +19,7 @@ import {
 import { PlaygroundLogo } from '@/components/PlaygroundLogo'
 import { ChatMessageContent } from '@/components/chat/ChatMessageContent'
 import { VoiceConsole } from '@/components/chat/VoiceConsole'
+import { PromptGuidanceTrace } from '@/components/PromptGuidanceTrace'
 import { LibraryInfluenceTrace } from '@/components/library/LibraryInfluenceTrace'
 import { LLMProviderToggle } from '@/components/llm/LLMProviderToggle'
 import type { AgentRecord, MessageRecord } from '@/types/database'
@@ -419,6 +420,7 @@ export function ChatConversationConsole({
           </InspectorPanel>
           <InspectorPanel title="Context packet" icon={Brain} tone="peach">
             <InspectorRows rows={contextRows} />
+            <PromptGuidanceTrace key={selectedMessage?.id} agentId={agent.id} calls={metadata?.promptGuidance} />
             {metadata?.libraryContextItems?.length ? <details className="border-t border-[#563e35] px-3.5 py-2.5"><summary className="cursor-pointer text-[11px] font-medium text-[#f2c19f]">Inspect {metadata.libraryContextItems.length} library source{metadata.libraryContextItems.length === 1 ? '' : 's'}</summary><div className="mt-2"><LibraryInfluenceTrace metadata={metadata} agentId={agent.id} compact /></div></details> : null}
           </InspectorPanel>
           <InspectorPanel title="Domain updates" icon={FileCheck2} tone="rose">

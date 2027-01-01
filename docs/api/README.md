@@ -198,3 +198,14 @@ For quality-gated routes, the response should include the blockers instead of si
 - [`../workflows/premium-workspaces.md`](../workflows/premium-workspaces.md)
 - [`../architecture/runtime.md`](../architecture/runtime.md)
 
+## Attempt fields
+
+Dream generate and Profile execute claim a new `attempt.id` on the existing session or run. Each entry in `attempt.calls` reports the stage, start time, input estimate, answer reserve, margin, context and timeout in milliseconds. Completed calls include elapsed milliseconds and the executed model when known. The API returns a failed record on generation errors. A 200 response alone does not indicate activation. Save on a failed Dream returns 409. Profile compatibility POST returns the active profile and a separate run with `success` reflecting readiness.
+
+PostgreSQL detail and workspace reads recover abandoned work after the last activity plus its call deadline and 15 seconds of grace. Legacy running rows use 60 seconds plus grace. Legacy failed rows with pending quality read as incomplete failures. A retry retains prior events and interview turns. Filter turns by `attemptId` for the current transcript.
+
+## Output snapshots
+
+Assistant `metadata.promptGuidance` contains calls with a `stage` and supplied `blocks`. Each block records the excerpt in `text`. A `profile` block can carry `profileId` and `runId`. An `impression` carries `sourceDreamId`, tilt and expiry. A `history` block represents a separately ranked saved Dream. An absent snapshot on older outputs means unknown. Never substitute today's active source.
+
+Creative session `contextPacket.directives` supplements `selectedSignals`. Artifact `promptGuidance` lists the blocks supplied for that version. Use the recorded `runId` for Profile run detail or `sourceDreamId` with `GET /api/agents/[id]/dream/saved/[dreamId]` for saved detail. A missing run has no run link.

@@ -131,3 +131,7 @@ stateDiagram-v2
 - `src/lib/repositories/dreamWorkspaceRepository.ts`
 - `src/components/dreams/DreamJournal.tsx`
 - `src/lib/db/schema.ts`
+
+## Reconnecting
+
+The workspace refreshes the selected detail and recent history when the browser comes back online or execution fails. Use Regen to retry a failed session. A saved session remains in the archive.

@@ -136,3 +136,7 @@ stateDiagram-v2
 - `src/lib/repositories/profileAnalysisRepository.ts`
 - `src/components/profile/ProfileViewer.tsx`
 - `src/lib/db/schema.ts`
+
+## Reconnecting
+
+The workspace refreshes the selected detail and recent history when the browser comes back online or execution fails. Use Retry analysis on a failed run to keep its ID and history. New analysis run starts a separate run.

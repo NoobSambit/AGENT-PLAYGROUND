@@ -44,18 +44,24 @@ async function main() {
     method: 'POST',
   })
 
-  await fetch(`${baseUrl}/api/agents/${agent.id}/profile/runs/${createPayload.run.id}/execute`, {
+  // A complete local interview may outlast the HTTP client's header deadline.
+  let executionError
+  const execution = fetch(`${baseUrl}/api/agents/${agent.id}/profile/runs/${createPayload.run.id}/execute`, {
     method: 'POST',
     headers: {
       'x-llm-provider': provider,
       'x-llm-model': model,
     },
-  })
+  }).then(async response => {
+    if (!response.ok) executionError = new Error('Profile execution returned ' + response.status)
+    await response.body?.cancel()
+  }).catch(error => { executionError = error })
 
   let detail = await getJson(`/api/agents/${agent.id}/profile/runs/${createPayload.run.id}`)
-  const maxPolls = 40
+  const maxPolls = 600
   let attempts = 0
   while (detail.run?.status === 'draft' || detail.run?.status === 'running') {
+    if (executionError && detail.run.status === 'draft') throw executionError
     if (attempts >= maxPolls) {
       throw new Error('Profile evaluation timed out waiting for run completion')
     }
@@ -64,6 +70,7 @@ async function main() {
     attempts += 1
   }
 
+  await execution
   const bootstrap = await getJson(`/api/agents/${agent.id}/profile`)
   const evaluation = detail.run?.latestEvaluation
   const profile = detail.run?.latestProfile
@@ -79,6 +86,10 @@ async function main() {
       latestStage: detail.run?.latestStage,
       transcriptCount: detail.run?.transcriptCount,
       sourceCount: detail.run?.sourceCount,
+      qualityStatus: detail.run?.qualityStatus,
+      failureReason: detail.run?.failureReason,
+      coverage: detail.run?.evidenceCoverage,
+      activeRunId: bootstrap.profile?.sourceRunId,
     },
     profile: profile
       ? {
